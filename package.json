@@ -1,0 +1,58 @@
+{
+  "name": "ember-exec",
+  "version": "0.1.0",
+  "description": "Always-warm execution engine for AI agents — persistent PowerShell/Python worker pools, stateful sessions, background jobs and zero-shell native primitives. 40x faster than one-shot shells.",
+  "type": "module",
+  "main": "./src/exec-engine.js",
+  "exports": {
+    ".": "./src/exec-engine.js",
+    "./mcp": "./mcp/server.mjs"
+  },
+  "bin": {
+    "ember-exec": "./bin/ember-exec.mjs"
+  },
+  "files": [
+    "src",
+    "bin",
+    "mcp",
+    "test",
+    "bench",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "check": "node --check src/exec-engine.js && node --check bin/ember-exec.mjs && node --check mcp/server.mjs",
+    "start": "node bin/ember-exec.mjs",
+    "test": "node test/selftest.mjs",
+    "bench": "node bench/bench.mjs",
+    "mcp": "node mcp/server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "ai-agent",
+    "agent-tools",
+    "shell",
+    "powershell",
+    "python",
+    "mcp",
+    "model-context-protocol",
+    "execution-engine",
+    "warm-pool",
+    "windows",
+    "llm",
+    "devtools"
+  ],
+  "license": "MIT",
+  "author": "LShowU",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LShowU/ember-exec.git"
+  },
+  "homepage": "https://github.com/LShowU/ember-exec#readme",
+  "bugs": {
+    "url": "https://github.com/LShowU/ember-exec/issues"
+  }
+}
