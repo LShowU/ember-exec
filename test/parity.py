@@ -28,7 +28,7 @@ CASES = [
     ("sh basename", {"lang": "sh", "code": "basename C:\\tmp\\a.txt"}),
     ("op env", {"op": "env", "name": "PATH"}),
     ("op json", {"op": "json", "code": '{"a":1,"b":[1,2]}'}),
-    ("op ls", {"op": "ls", "path": CWD, "maxResults": 5}),
+    ("op ls", {"op": "ls", "path": CWD, "maxResults": 5, "detail": True}),
     ("op find", {"op": "find", "path": CWD, "pattern": "*.json", "maxResults": 5}),
     ("op grep", {"op": "grep", "pattern": "ember", "path": CWD, "maxResults": 5}),
     ("op tail", {"op": "tail", "file": r"E:\\tmp\\dsh-exec-publish\\package.json", "lines": 5}),
@@ -63,25 +63,60 @@ def norm(d):
     return {k: v for k, v in d.items() if k not in SKIP_KEYS}
 
 
+# The Rust build omits fields that carry no information (null values, and
+# timedOut/truncated when false) to keep the response small. Fill those
+# defaults back in before comparing, so "absent" and "present-but-default"
+# are treated as the same thing.
+DEFAULTS = {
+    "timedOut": False,
+    "timeoutReason": None,
+    "truncated": False,
+    "fullLogPath": None,
+    "stderr": None,
+    "session": None,
+    "warm": False,
+    "builtin": False,
+    "diagnosis": None,
+}
+
+
+def fill_defaults(d):
+    if not isinstance(d, dict):
+        return d
+    out = dict(d)
+    for k, v in DEFAULTS.items():
+        out.setdefault(k, v)
+    return out
+
+
+def norm_rust(d):
+    return norm(fill_defaults(d))
+
+
+def norm_node(d):
+    return norm(fill_defaults(d))
+
+
 def main():
     fails = 0
     for label, req in CASES:
         a = run([RUST, "--json"], req)
         b = run(NODE + ["--json"], req)
-        na, nb = norm(a), norm(b)
+        na, nb = norm_rust(a), norm_node(b)
         same = na == nb
         if not same:
             fails += 1
         print(("PASS " if same else "FAIL ") + label)
         if not same:
-            print("   rust:", json.dumps(na, ensure_ascii=False)[:300])
-            print("   node:", json.dumps(nb, ensure_ascii=False)[:300])
+            print("   rust:", json.dumps(na, ensure_ascii=False)[:400])
+            print("   node:", json.dumps(nb, ensure_ascii=False)[:400])
     print(f"\n{len(CASES) - fails}/{len(CASES)} cases identical")
     return 1 if fails else 0
 
 
 if __name__ == "__main__":
     sys.exit(main())
+
 
 
 

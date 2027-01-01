@@ -1,3 +1,7 @@
+// The MCP tool schema is one large json! literal; the default macro recursion
+// limit is not deep enough for it.
+#![recursion_limit = "512"]
+
 mod builtins;
 mod diagnose;
 mod engine;
@@ -56,6 +60,7 @@ fn main() {
     let mut pattern = String::new();
     let mut ext = String::new();
     let mut lines: Option<u64> = None;
+    let mut detail = false;
     let mut background = false;
     let mut timeout_ms: Option<u64> = None;
     let mut idle_ms: Option<u64> = None;
@@ -118,6 +123,7 @@ fn main() {
                     pattern = v;
                 }
             }
+            "--detail" => detail = true,
             "--ext" => {
                 if let Some(v) = next(&mut i) {
                     ext = v;
@@ -167,6 +173,7 @@ fn main() {
                 println!("  --pattern <glob|text>                   op=find pattern / op=grep search text");
                 println!("  --ext <ext>                             op=find/grep extension filter");
                 println!("  --lines <n>                             op=tail line count");
+                println!("  --detail                                op=ls: include sizeKB and mtime (costs one stat per entry)");
                 println!("  --session <name>                        Named stateful session");
                 println!("  --timeoutMs <n>                         Total timeout in ms");
                 println!("  --idleTimeoutMs <n>                     No-output idle timeout in ms");
@@ -239,6 +246,9 @@ fn main() {
                     req["path"] = Value::String(dir.clone());
                 } else if !rest.is_empty() {
                     req["path"] = Value::String(rest.join(" "));
+                }
+                if detail {
+                    req["detail"] = Value::Bool(true);
                 }
             }
             "tail" => {

@@ -9,16 +9,51 @@ Node 版的全部延迟都压在 **进程启动** 上：
 | | Node 版 | Rust 版 |
 |---|---|---|
 | CLI 冷启动（一次调用，中位数） | ~125 ms | **~15 ms**（8×） |
-| 温热 MCP 调用 `echo` | ~0.35 ms | **~0.11 ms**（3×） |
-| 温热 MCP 调用 python | ~5.9 ms | **~4.7 ms** |
+| 温热 MCP 调用 `echo` | ~0.35 ms | **~0.09 ms**（4×） |
+| 温热 MCP 调用 python | ~5.9 ms | **~1.4 ms** |
 | 温热 MCP 调用 pwsh | ~12 ms | ~15 ms（持平，取决于 pwsh 本身） |
-| 温热 MCP 调用 `op ls` | ~1.2 ms | ~1.6 ms（持平） |
-| 温热 MCP 调用 `op find` | ~2.3 ms | **~1.4 ms** |
+| 温热 MCP 调用 `op ls` | ~1.2 ms | **~0.1–0.5 ms** |
+| 温热 MCP 调用 `op find` | ~2.3 ms | **~0.5 ms** |
 | 二进制体积 | 需要 Node ≥18 | 单文件 ~4 MB，无运行时依赖 |
 
-> 数据来自 `bench/rust_bench.py`，同机同负载，20 次取中位数。
-> 温热池的语义完全一致，所以 pwsh/python 这类「真正的开销在子进程」的操作两者打平是预期结果；
-> Rust 的优势在启动、内建命令和原生 ops。
+> 数据来自 `test/rust_bench.py`，同机同负载，20 次取中位数。
+
+### 多规模：对 fastsh（同为原生二进制）的对比
+
+`op ls` 按目录规模（N 个文件）：
+
+| N | Rust | fastsh |
+|---|---|---|
+| 10 | **0.13 ms** | 0.72 ms |
+| 100 | **0.10 ms** | 0.74 ms |
+| 1000 | **0.56 ms** | 2.11 ms |
+
+`op tail` 按文件规模（N 行）：
+
+| N | Rust | fastsh |
+|---|---|---|
+| 100 | **0.07 ms** | 0.56 ms |
+| 1 万 | **0.22 ms** | 0.52 ms |
+| 20 万 | **0.25 ms** | 0.51 ms |
+
+`op grep`、`op json`、`batch`、python 输出在全部规模下 Rust 均领先。
+实现要点：`ls` 先只读目录项、只对要返回的切片做 stat（按 size/mtime 排序时才全量 stat）；
+`tail` 从文件尾 seek 回读，不读整个文件；`json` 查询逐层借引用，不克隆子树。
+
+### Token 预算
+
+响应刻意精简，让 agent 少付费：
+
+* 省略无信息量的字段：`null`、`timedOut:false`、`truncated:false`
+* 去掉回显字段 `argv` / `command`
+* `op ls` 默认只返回 `name` + `type`，要 `sizeKB`/`mtime` 时传 `detail:true`
+* 输出超出预算会截断，并给出 `truncated` + `fullLogPath`
+
+| 任务 | 精简前 | 精简后 |
+|---|---|---|
+| `echo hi` | 165 B | **87 B** |
+| `op ls` 10 文件 | 889 B | **459 B** |
+| `batch` 100 条 | 16625 B | **8845 B** |
 
 ## 用法
 

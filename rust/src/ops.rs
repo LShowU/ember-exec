@@ -49,13 +49,11 @@ fn b_arg(v: &Value, k: &str, d: bool) -> bool {
 }
 
 fn cwd_default(v: &Value) -> String {
-    let d = s_arg(v, "dir");
-    if !d.trim().is_empty() {
-        return d;
-    }
-    let c = s_arg(v, "cwd");
-    if !c.trim().is_empty() {
-        return c;
+    for key in ["dir", "path", "cwd"] {
+        let d = s_arg(v, key);
+        if !d.trim().is_empty() {
+            return d;
+        }
     }
     std::env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
@@ -371,6 +369,21 @@ pub fn native_grep(req: &Value) -> Value {
     })
 }
 
+/// Fetch (size, mtime_ms) for one path. Missing files yield (0, 0).
+fn stat_entry(p: &Path) -> (u64, u128) {
+    fs::metadata(p)
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            (m.len(), mt)
+        })
+        .unwrap_or((0, 0))
+}
+
 pub fn native_ls(req: &Value) -> Value {
     let t0 = Instant::now();
     let dir = cwd_default(req);
@@ -388,13 +401,15 @@ pub fn native_ls(req: &Value) -> Value {
         }
     };
 
-    let mut items: Vec<(String, String, Option<f64>, Option<String>, u64, u128)> = Vec::new();
+    // Pass 1 — names + types only. `file_type()` comes straight from the
+    // directory entry (no extra syscall), so a 1000-entry directory costs one
+    // readdir instead of 1000 stat() calls.
+    let mut names: Vec<(String, String)> = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if !hidden && name.starts_with('.') {
             continue;
         }
-        let p = e.path();
         let ft = e.file_type().ok();
         let kind = if ft.as_ref().map(|t| t.is_dir()).unwrap_or(false) {
             "dir"
@@ -403,56 +418,71 @@ pub fn native_ls(req: &Value) -> Value {
         } else {
             "file"
         };
-        let (size, mtime_ms) = fs::metadata(&p)
-            .map(|m| {
-                let mt = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                (m.len(), mt)
-            })
-            .unwrap_or((0, 0));
-        let size_kb = if kind == "dir" {
-            None
-        } else {
-            Some(round1(size as f64 / 1024.0))
-        };
-        let size_for_sort = if kind == "dir" { 0 } else { size };
-        items.push((
-            name,
-            kind.to_string(),
-            size_kb,
-            mtime_string(mtime_ms),
-            size_for_sort,
-            mtime_ms,
-        ));
+        names.push((name, kind.to_string()));
     }
+    let total = names.len();
+    let cap = limit.clamp(1, 500);
 
-    match sort.as_str() {
-        "mtime" => items.sort_by(|a, b| b.5.cmp(&a.5)),
-        "size" => items.sort_by(|a, b| b.4.cmp(&a.4)),
-        _ => items.sort_by(|a, b| {
+    // Sorting by size/mtime needs metadata, so only those paths pay the stat
+    // cost — and even then only for the entries we are going to return.
+    let mut items: Vec<(String, String, Option<(u64, u128)>)> = Vec::new();
+    if sort == "size" || sort == "mtime" {
+        for (name, kind) in names {
+            let p = Path::new(&dir).join(&name);
+            let st = stat_entry(&p);
+            items.push((name, kind, Some(st)));
+        }
+        if sort == "mtime" {
+            items.sort_by(|a, b| {
+                let (_, _, sa) = a;
+                let (_, _, sb) = b;
+                sb.as_ref().map(|v| v.1).cmp(&sa.as_ref().map(|v| v.1))
+            });
+        } else {
+            items.sort_by(|a, b| {
+                let (_, ka, sa) = a;
+                let (_, kb, sb) = b;
+                let va = if ka == "dir" { 0 } else { sa.as_ref().map(|v| v.0).unwrap_or(0) };
+                let vb = if kb == "dir" { 0 } else { sb.as_ref().map(|v| v.0).unwrap_or(0) };
+                vb.cmp(&va)
+            });
+        }
+    } else {
+        names.sort_by(|a, b| {
             let da = if a.1 == "dir" { 0 } else { 1 };
             let db = if b.1 == "dir" { 0 } else { 1 };
             da.cmp(&db)
                 .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-        }),
+        });
+        items = names.into_iter().map(|(n, k)| (n, k, None)).collect();
     }
 
-    let total = items.len();
-    let cap = limit.clamp(1, 500);
+    // Stat only the slice we actually return.
     let truncated = total > cap;
+    let detail = b_arg(req, "detail", false);
     let entries: Vec<Value> = items
         .iter()
         .take(cap)
-        .map(|(name, kind, size_kb, mtime, _, _)| {
+        .map(|(name, kind, pre)| {
+            if !detail {
+                // Lean default: the agent almost always wants just the listing.
+                // Skipping size/mtime also avoids a stat per entry.
+                return json!({"name": name, "type": kind});
+            }
+            let (size, mt) = match pre {
+                Some(v) => *v,
+                None => stat_entry(&Path::new(&dir).join(name)),
+            };
+            let size_kb = if kind == "dir" {
+                None
+            } else {
+                Some(round1(size as f64 / 1024.0))
+            };
             json!({
                 "name": name,
                 "type": kind,
                 "sizeKB": size_kb,
-                "mtime": mtime,
+                "mtime": mtime_string(mt),
             })
         })
         .collect();
@@ -467,6 +497,53 @@ pub fn native_ls(req: &Value) -> Value {
         "ms": t0.elapsed().as_millis() as u64,
         "entries": entries,
     })
+}
+
+/// Read the last `want` lines of a file by seeking from the end.
+///
+/// Walks backwards in fixed-size chunks and stops as soon as `want` newlines
+/// have been seen, so a 200k-line log costs one chunk read rather than the
+/// whole file.
+fn tail_from_end(path: &str, want: usize) -> std::io::Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const CHUNK: u64 = 64 * 1024;
+    let mut f = fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut pos = len;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut nl_seen = 0usize;
+
+    while pos > 0 {
+        let read_from = pos.saturating_sub(CHUNK);
+        let to_read = (pos - read_from) as usize;
+        f.seek(SeekFrom::Start(read_from))?;
+        let mut chunk = vec![0u8; to_read];
+        f.read_exact(&mut chunk)?;
+        // Count only the newlines in the freshly-read chunk — counting the
+        // whole buffer would double-count everything already read.
+        nl_seen += chunk.iter().filter(|&&b| b == b'\n').count();
+        let mut new_buf = chunk;
+        new_buf.extend_from_slice(&buf);
+        buf = new_buf;
+        pos = read_from;
+        if nl_seen > want {
+            break;
+        }
+    }
+
+    let text = String::from_utf8_lossy(&buf).replace("\r\n", "\n");
+    let lines: Vec<&str> = text.split('\n').collect();
+    // The buffer may start mid-line; drop that partial line unless we hit BOF.
+    // Keep the trailing "" that split() produces when the file ends with a
+    // newline — the reference implementation counts it as a line too.
+    let slice: Vec<&str> = if pos > 0 { lines[1..].to_vec() } else { lines.clone() };
+    let start = slice.len().saturating_sub(want);
+    Ok(slice[start..].iter().map(|s| s.to_string()).collect())
 }
 
 pub fn native_tail(req: &Value) -> Value {
@@ -489,24 +566,36 @@ pub fn native_tail(req: &Value) -> Value {
     let filter = s_arg(req, "filter");
     let case_sensitive = b_arg(req, "caseSensitive", false);
 
-    let text = match fs::read_to_string(&file) {
-        Ok(t) => t.replace("\r\n", "\n"),
-        Err(e) => {
-            return json!({"ok": false, "op": "tail", "file": file, "error": e.to_string()});
+    let sliced: Vec<String> = if head || !filter.is_empty() {
+        // Head and filtered scans have to look at the file from the start.
+        let text = match fs::read_to_string(&file) {
+            Ok(t) => t.replace("\r\n", "\n"),
+            Err(e) => {
+                return json!({"ok": false, "op": "tail", "file": file, "error": e.to_string()});
+            }
+        };
+        let mut arr: Vec<&str> = text.split('\n').collect();
+        if !filter.is_empty() {
+            let pat = regex::escape(&filter);
+            if let Ok(rx) = RegexBuilder::new(&pat).case_insensitive(!case_sensitive).build() {
+                arr = arr.into_iter().filter(|l| rx.is_match(l)).collect();
+            }
         }
-    };
-    let mut arr: Vec<&str> = text.split('\n').collect();
-    if !filter.is_empty() {
-        let pat = regex::escape(&filter);
-        if let Ok(rx) = RegexBuilder::new(&pat).case_insensitive(!case_sensitive).build() {
-            arr = arr.into_iter().filter(|l| rx.is_match(l)).collect();
+        if head {
+            arr.iter().take(lines_want).map(|s| s.to_string()).collect()
+        } else {
+            let start = arr.len().saturating_sub(lines_want);
+            arr[start..].iter().map(|s| s.to_string()).collect()
         }
-    }
-    let sliced: Vec<&str> = if head {
-        arr.iter().take(lines_want).cloned().collect()
     } else {
-        let start = arr.len().saturating_sub(lines_want);
-        arr[start..].to_vec()
+        // Plain tail: seek from the end and walk backwards until we have
+        // enough lines. Never reads the whole file.
+        match tail_from_end(&file, lines_want) {
+            Ok(v) => v,
+            Err(e) => {
+                return json!({"ok": false, "op": "tail", "file": file, "error": e.to_string()});
+            }
+        }
     };
 
     json!({
@@ -534,27 +623,29 @@ pub fn native_json(req: &Value) -> Value {
         Ok(t) => t,
         Err(e) => return json!({"ok": false, "op": "json", "error": e.to_string()}),
     };
-    let parsed: Value = match serde_json::from_str(&text) {
+    let parsed: Value = match serde_json::from_slice(text.as_bytes()) {
         Ok(v) => v,
         Err(e) => return json!({"ok": false, "op": "json", "error": e.to_string()}),
     };
     let query = s_arg(req, "query");
+    // Walk the parsed tree by reference — cloning at every step would copy the
+    // entire subtree (e.g. a 100k-item array) just to read one leaf.
     let value = if query.trim().is_empty() {
         parsed
     } else {
-        let mut cur = parsed;
+        let mut cur: &Value = &parsed;
         for seg in query.split('.') {
             if seg.is_empty() {
                 continue;
             }
             cur = match cur {
                 Value::Object(m) => match m.get(seg) {
-                    Some(v) => v.clone(),
+                    Some(v) => v,
                     None => {
                         return json!({"ok": false, "op": "json", "error": format!("key not found: {}", seg)})
                     }
                 },
-                Value::Array(a) => match seg.parse::<usize>().ok().and_then(|i| a.get(i).cloned()) {
+                Value::Array(a) => match seg.parse::<usize>().ok().and_then(|i| a.get(i)) {
                     Some(v) => v,
                     None => {
                         return json!({"ok": false, "op": "json", "error": format!("index not found: {}", seg)})
@@ -565,7 +656,7 @@ pub fn native_json(req: &Value) -> Value {
                 }
             };
         }
-        cur
+        cur.clone()
     };
     json!({
         "ok": true,

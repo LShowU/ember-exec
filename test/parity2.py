@@ -22,19 +22,38 @@ def run(cmd, req):
         return {"_raw": p.stdout[:300], "_err": p.stderr[:300]}
 
 
+# The Rust build omits fields that carry no information (null values, and
+# timedOut/truncated when false). Fill those defaults back in so "absent" and
+# "present-but-default" compare as the same thing.
+DEFAULTS = {
+    "timedOut": False,
+    "timeoutReason": None,
+    "truncated": False,
+    "fullLogPath": None,
+    "stderr": None,
+    "session": None,
+    "warm": False,
+    "builtin": False,
+    "diagnosis": None,
+}
+
+
 def norm(d):
     if isinstance(d, list):
         return [norm(x) for x in d]
     if not isinstance(d, dict):
         return {"_v": d}
-    return {k: norm(v) for k, v in d.items() if k not in SKIP}
+    filled = dict(d)
+    for k, v in DEFAULTS.items():
+        filled.setdefault(k, v)
+    return {k: norm(v) for k, v in filled.items() if k not in SKIP}
 
 
 CASES = [
     ("op ports", {"op": "ports", "ports": [135, 445, 65500]}),
     ("op diff same", {"op": "diff", "fileA": CWD + r"\package.json", "fileB": CWD + r"\package.json"}),
     ("op json query", {"op": "json", "file": CWD + r"\package.json", "query": "name"}),
-    ("op ls sort=size", {"op": "ls", "dir": CWD, "sort": "size", "limit": 5}),
+    ("op ls sort=size", {"op": "ls", "dir": CWD, "sort": "size", "limit": 5, "detail": True}),
     ("op find ext", {"op": "find", "dir": CWD, "ext": "json", "maxResults": 5}),
     ("op grep regex", {"op": "grep", "pattern": "^import", "dir": CWD + r"\src", "isRegex": True, "maxMatches": 5}),
     ("op tail head", {"op": "tail", "file": CWD + r"\package.json", "head": True, "lines": 3}),
@@ -67,6 +86,7 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
 
 
 

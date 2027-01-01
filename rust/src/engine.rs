@@ -87,6 +87,23 @@ fn count_lines(text: &str) -> usize {
     n
 }
 
+/// Strip fields that carry no information so the model pays fewer tokens.
+///
+///  * `null` values are dropped entirely
+///  * `timedOut` / `truncated` are only meaningful when true
+///  * the `command` / `argv` echo is dropped (the caller already knows it)
+pub(crate) fn compact(mut v: Value) -> Value {
+    if let Some(obj) = v.as_object_mut() {
+        obj.retain(|_, val| !val.is_null());
+        for key in ["timedOut", "truncated"] {
+            if obj.get(key) == Some(&Value::Bool(false)) {
+                obj.remove(key);
+            }
+        }
+    }
+    v
+}
+
 fn builtin_result(r: builtins::BuiltinResult, max_lines: usize, max_chars: usize) -> Value {
     let f = format_streams(&r.output, &r.stderr, max_lines, max_chars, "");
     let total_lines = count_lines(&r.output);
@@ -94,8 +111,6 @@ fn builtin_result(r: builtins::BuiltinResult, max_lines: usize, max_chars: usize
         "ok": r.ok,
         "lang": "sh",
         "builtin": true,
-        "command": r.command,
-        "argv": r.argv,
         "exitCode": r.exit_code,
         "ms": 0,
         "output": f.output,
@@ -111,6 +126,10 @@ fn builtin_result(r: builtins::BuiltinResult, max_lines: usize, max_chars: usize
 
 /// Synchronous subset: only builtins and ops that need no async runtime.
 pub fn execute_fast_sync(req: &Value) -> Value {
+    compact(execute_fast_sync_inner(req))
+}
+
+fn execute_fast_sync_inner(req: &Value) -> Value {
     let op = str_arg(req, "op").to_lowercase();
     if op == "find" || op == "grep" || op == "ls" || op == "tail" || op == "json" || op == "env"
         || op == "diff" || op == "ports" || op == "proc"
@@ -144,6 +163,10 @@ pub fn execute_fast_sync(req: &Value) -> Value {
 }
 
 pub async fn execute_fast(engine: &Engine, req: &Value) -> Value {
+    compact(execute_fast_inner(engine, req).await)
+}
+
+async fn execute_fast_inner(engine: &Engine, req: &Value) -> Value {
     let op = str_arg(req, "op").to_lowercase();
     if op == "find" || op == "grep" || op == "ls" || op == "tail" || op == "json" || op == "env"
         || op == "diff" || op == "ports" || op == "proc" || op == "http"
