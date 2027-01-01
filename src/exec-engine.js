@@ -3579,6 +3579,7 @@ export function compactText(v) {
       if (typeof v.cwd === 'string') s += `cwd: ${v.cwd}\n`
     } else if (typeof v.jobId === 'string') {
       s += `jobId: ${v.jobId}\n`
+      if (v.detached) s += 'detached: still running\n'
       if (typeof v.pid === 'number') s += `pid: ${v.pid}\n`
       if (typeof v.logPath === 'string') s += `log: ${v.logPath}\n`
     } else if (Array.isArray(v.sessions)) {
@@ -3604,6 +3605,8 @@ export function compactText(v) {
   }
 
   if (v.stderr) pushTag(`[stderr] ${String(v.stderr).trimEnd()}`)
+
+  if (v.op === 'poll') pushTag(v.running ? '[running]' : '[done]')
 
   if (v.timedOut) {
     pushTag(`[timeout] ${v.timeoutReason || 'timeout'}`)

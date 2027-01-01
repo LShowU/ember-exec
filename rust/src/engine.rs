@@ -162,48 +162,71 @@ fn execute_fast_sync_inner(req: &Value) -> Value {
     json!({"ok": false, "error": "execute_fast_sync only handles builtins and sync ops"})
 }
 
-/// detachOnTimeout: a timed-out command is promoted to a background job so the
-/// work is not lost (the Node engine keeps the same live process; here the
-/// command is re-launched as a detached job and its id is returned).
-async fn maybe_detach(
+/// detachOnTimeout: the job exists from the start.
+///
+/// A timeout means "stop waiting", never "kill and re-run". The command keeps
+/// running, its output keeps flowing into the job log, and the caller gets a
+/// jobId it can poll. Re-launching the command on timeout — what this replaced
+/// — would duplicate every side effect.
+async fn run_detachable(
     engine: &Engine,
-    r: &Value,
     lang: &str,
     code: &str,
     cwd: &str,
     timeout_ms: u64,
-    req: &Value,
-) -> Option<Value> {
-    let detach = req
-        .get("detachOnTimeout")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !detach {
-        return None;
-    }
-    if !r.get("timedOut").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return None;
-    }
+    max_lines: usize,
+    max_chars: usize,
+) -> Value {
     let mut jobs = engine.jobs.lock().await;
-    let bg = jobs.run(lang, code, cwd, timeout_ms, true).await;
-    let id = bg
+    let started = jobs.run(lang, code, cwd, timeout_ms, true).await;
+    let id = started
         .get("jobId")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
     if id.is_empty() {
-        return None;
+        return started;
     }
-    Some(json!({
+
+    if jobs.wait_for(&id, timeout_ms).await {
+        // Finished within the budget — hand back a normal result.
+        let p = jobs.poll(&json!({"jobId": id, "tail": 1_000_000u64})).await;
+        let out = p
+            .get("output")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let ec = p.get("exitCode").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let fmt = crate::output::format_streams(&out, "", max_lines, max_chars, "");
+        let mut v = json!({
+            "ok": ec == 0,
+            "lang": lang,
+            "exitCode": ec,
+            "ms": p.get("elapsedMs").cloned().unwrap_or(json!(0)),
+            "output": fmt.output,
+            "truncated": fmt.truncated,
+            "totalLines": fmt.total_lines,
+        });
+        if fmt.truncated {
+            if let Some(lp) = p.get("logPath") {
+                v["fullLogPath"] = lp.clone();
+            }
+        }
+        return v;
+    }
+
+    let mut v = json!({
         "ok": true,
         "lang": lang,
         "detached": true,
         "jobId": id,
-        "pid": bg.get("pid").cloned().unwrap_or(Value::Null),
-        "logPath": bg.get("logPath").cloned().unwrap_or(Value::Null),
-        "output": r.get("output").cloned().unwrap_or(Value::String(String::new())),
-        "timedOut": true,
-    }))
+    });
+    for key in ["pid", "logPath"] {
+        if let Some(x) = started.get(key) {
+            v[key] = x.clone();
+        }
+    }
+    v
 }
 
 pub async fn execute_fast(engine: &Engine, req: &Value) -> Value {
@@ -312,6 +335,19 @@ async fn execute_fast_inner(engine: &Engine, req: &Value) -> Value {
         return jobs.run(&lang, &code, &cwd, timeout_ms, true).await;
     }
 
+    // detachOnTimeout: run as a job from the start and just stop waiting when the
+    // budget runs out. Sessions are excluded — they need the persistent worker.
+    if session.is_empty()
+        && req
+            .get("detachOnTimeout")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        let r =
+            run_detachable(engine, &lang, &code, &cwd, timeout_ms, max_lines, max_chars).await;
+        return crate::diagnose::attach(r, req);
+    }
+
     // ---- python ------------------------------------------------------------
     // ---- node / cmd (one-shot, no warm pool) -------------------------------
     if lang == "node" || lang == "cmd" {
@@ -337,10 +373,6 @@ async fn execute_fast_inner(engine: &Engine, req: &Value) -> Value {
         }
         let mut pool = engine.python_pool.lock().await;
         let r = pool.run(&bin, &code, opts).await;
-        drop(pool);
-        if let Some(d) = maybe_detach(engine, &r, "python", &code, &cwd, timeout_ms, req).await {
-            return d;
-        }
         return crate::diagnose::attach(r, req);
     }
 
@@ -363,10 +395,6 @@ async fn execute_fast_inner(engine: &Engine, req: &Value) -> Value {
         }
         let mut pool = engine.pwsh_pool.lock().await;
         let r = pool.run(&bin, &code, opts).await;
-        drop(pool);
-        if let Some(d) = maybe_detach(engine, &r, "pwsh", &code, &cwd, timeout_ms, req).await {
-            return d;
-        }
         return crate::diagnose::attach(r, req);
     }
 

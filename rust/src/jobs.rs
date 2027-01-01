@@ -57,6 +57,14 @@ impl BgJobManager {
             let mut c = Command::new("python");
             c.args(["-u", "-X", "utf8", "-c", code]);
             c
+        } else if lang == "node" {
+            let mut c = Command::new("node");
+            c.args(["-e", code]);
+            c
+        } else if lang == "cmd" {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/d", "/s", "/c", &format!("chcp 65001 >nul & {}", code)]);
+            c
         } else {
             let (bin, _is7) = crate::pwsh::resolve_pwsh_binary();
             let mut c = Command::new(&bin);
@@ -71,11 +79,27 @@ impl BgJobManager {
             ]);
             c
         };
+
+        // The job's stdout/stderr go to the log file so op=poll can read them.
+        // (Previously they went to /dev/null, so poll always came back empty.)
+        let log_file = match fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                return json!({"ok": false, "error": format!("cannot create job log: {}", e)});
+            }
+        };
+        let log_err = log_file.try_clone().ok();
         cmd.current_dir(cwd)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(log_file))
             .kill_on_drop(false);
+        if let Some(e) = log_err {
+            cmd.stderr(Stdio::from(e));
+        }
         cmd.env_remove("ELECTRON_RUN_AS_NODE");
         #[cfg(windows)]
         {
@@ -202,6 +226,40 @@ impl BgJobManager {
             "pid": job.pid,
             "logPath": job.log_path,
         })
+    }
+
+    /// Wait until the job finishes or `ms` elapses. Returns true if it finished.
+    ///
+    /// Used by detachOnTimeout: the job exists from the start, and a timeout is
+    /// only "stop waiting" — never "kill and re-run".
+    pub async fn wait_for(&mut self, id: &str, ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            let Some(job) = self.jobs.get_mut(id) else {
+                return false;
+            };
+            if !job.finished {
+                if let Some(child) = job.child.as_mut() {
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            job.finished = true;
+                            job.exit_code = st.code();
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            job.finished = true;
+                        }
+                    }
+                }
+            }
+            if job.finished {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     pub async fn kill(&mut self, req: &Value) -> Value {

@@ -160,6 +160,9 @@ fn compact_text(v: &Value) -> String {
         } else if let Some(id) = v.get("jobId").and_then(|x| x.as_str()) {
             // background job — the id is the whole point of the call.
             s.push_str(&format!("jobId: {}\n", id));
+            if v.get("detached").and_then(|x| x.as_bool()).unwrap_or(false) {
+                s.push_str("detached: still running\n");
+            }
             if let Some(pid) = v.get("pid").and_then(|x| x.as_u64()) {
                 s.push_str(&format!("pid: {}\n", pid));
             }
@@ -202,6 +205,12 @@ fn compact_text(v: &Value) -> String {
         }
     }
 
+    // op=poll: say whether the job is still running.
+    if v.get("op").and_then(|x| x.as_str()) == Some("poll") {
+        let running = v.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
+        push_tag(&mut s, if running { "[running]" } else { "[done]" });
+    }
+
     let timed_out = v.get("timedOut").and_then(|x| x.as_bool()).unwrap_or(false);
     if timed_out {
         let reason = v.get("timeoutReason").and_then(|x| x.as_str()).unwrap_or("timeout");
@@ -237,8 +246,7 @@ fn compact_text(v: &Value) -> String {
         }
     }
 
-    if let Some(d) = v.get("diagnosis") {
-        if let Some(hint) = d.get("hint").and_then(|x| x.as_str()) {
+    if let Some(d) = v.get("diagnosis") {        if let Some(hint) = d.get("hint").and_then(|x| x.as_str()) {
             push_tag(&mut s, &format!("[hint] {}", hint));
         }
     }
