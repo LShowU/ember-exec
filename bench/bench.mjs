@@ -11,6 +11,14 @@ import { executeFast, getExecStats, disposeExecEngine } from '../src/exec-engine
 
 const N = Number(process.env.BENCH_N || 9)
 
+// Cross-platform binaries. Windows PowerShell 5.1 does not exist off Windows, so its
+// row is skipped there.
+const isWin = process.platform === 'win32'
+const PW51 = isWin ? 'powershell.exe' : null
+const PW7 = isWin ? 'pwsh.exe' : 'pwsh'
+const PY = process.env.BENCH_PYTHON || (isWin ? 'python.exe' : 'python3')
+const NODE = isWin ? 'node.exe' : 'node'
+
 function timeSync(cmd, args) {
   const t0 = process.hrtime.bigint()
   spawnSync(cmd, args, { stdio: 'ignore', windowsHide: true })
@@ -45,19 +53,19 @@ await executeFast({ command: '1+1', lang: 'pwsh' })
 await executeFast({ command: '1+1', lang: 'python' })
 
 const coldPwsh51 = []
-for (let i = 0; i < N; i++) coldPwsh51.push(timeSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '1+1']))
+if (PW51) for (let i = 0; i < N; i++) coldPwsh51.push(timeSync(PW51, ['-NoProfile', '-NonInteractive', '-Command', '1+1']))
 const coldPwsh7 = []
-for (let i = 0; i < N; i++) coldPwsh7.push(timeSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', '1+1']))
+for (let i = 0; i < N; i++) coldPwsh7.push(timeSync(PW7, ['-NoProfile', '-NonInteractive', '-Command', '1+1']))
 const warmPwsh = []
 for (let i = 0; i < N; i++) warmPwsh.push(await timeWarm({ command: '1+1', lang: 'pwsh' }))
 
 const coldPy = []
-for (let i = 0; i < N; i++) coldPy.push(timeSync('python.exe', ['-c', 'print(1+1)']))
+for (let i = 0; i < N; i++) coldPy.push(timeSync(PY, ['-c', 'print(1+1)']))
 const warmPy = []
 for (let i = 0; i < N; i++) warmPy.push(await timeWarm({ command: 'print(1+1)', lang: 'python' }))
 
 const coldNode = []
-for (let i = 0; i < N; i++) coldNode.push(timeSync('node.exe', ['-e', 'console.log(1+1)']))
+for (let i = 0; i < N; i++) coldNode.push(timeSync(NODE, ['-e', 'console.log(1+1)']))
 
 // named session continuation
 await executeFast({ session: 'bench', command: '$global:acc = 1', lang: 'pwsh' })
@@ -65,24 +73,33 @@ const warmSteps = []
 for (let i = 0; i < N; i++) warmSteps.push(await timeWarm({ session: 'bench', command: '$global:acc = $global:acc + 1; $global:acc', lang: 'pwsh' }))
 await executeFast({ op: 'session_close', session: 'bench' })
 
-// heavy import: numpy cold vs warm session
+// heavy import: numpy cold vs warm session (skipped when numpy is not installed)
+const hasNumpy = (await executeFast({ command: 'import numpy', lang: 'python' })).ok
 const heavyCold = []
-for (let i = 0; i < Math.max(3, Math.ceil(N / 3)); i++) heavyCold.push(timeSync('python.exe', ['-c', 'import numpy as np; print(np.arange(1000).sum())']))
-await executeFast({ session: 'np', command: 'import numpy as np', lang: 'python' })
 const heavyWarm = []
-for (let i = 0; i < N; i++) heavyWarm.push(await timeWarm({ session: 'np', command: 'print(np.arange(1000).sum())', lang: 'python' }))
-await executeFast({ op: 'session_close', session: 'np' })
+if (hasNumpy) {
+  for (let i = 0; i < Math.max(3, Math.ceil(N / 3)); i++) heavyCold.push(timeSync(PY, ['-c', 'import numpy as np; print(np.arange(1000).sum())']))
+  await executeFast({ session: 'np', command: 'import numpy as np', lang: 'python' })
+  for (let i = 0; i < N; i++) heavyWarm.push(await timeWarm({ session: 'np', command: 'print(np.arange(1000).sum())', lang: 'python' }))
+  await executeFast({ op: 'session_close', session: 'np' })
+} else {
+  console.error('note: numpy not installed, skipping the numpy rows')
+}
 
 const rows = [
-  ['PowerShell 5.1 一次性调用', coldPwsh51],
+  ...(PW51 ? [['PowerShell 5.1 一次性调用', coldPwsh51]] : []),
   ['PowerShell 7 一次性调用', coldPwsh7],
   ['Ember 温热 pwsh 池', warmPwsh],
   ['Python 一次性调用', coldPy],
   ['Ember 温热 Python 内核', warmPy],
   ['Node 一次性调用', coldNode],
   ['Ember 命名会话续跑', warmSteps],
-  ['Python 导入 numpy（冷）', heavyCold],
-  ['Python 导入 numpy（热，会话）', heavyWarm],
+  ...(hasNumpy
+    ? [
+        ['Python 导入 numpy（冷）', heavyCold],
+        ['Python 导入 numpy（热，会话）', heavyWarm],
+      ]
+    : []),
 ]
 
 console.log('| 场景 | 中位数 | p95 | 最小 | 最大 |')
@@ -92,16 +109,18 @@ for (const [label, arr] of rows) {
   console.log(`| ${label} | ${fmt(s.median)} | ${fmt(s.p95)} | ${fmt(s.min)} | ${fmt(s.max)} |`)
 }
 
-const sCold = stats(coldPwsh51)
+const sCold = stats(coldPwsh51.length ? coldPwsh51 : coldPwsh7)
 const sWarm = stats(warmPwsh)
 const sColdPy = stats(coldPy)
 const sWarmPy = stats(warmPy)
-const sColdNp = stats(heavyCold)
-const sWarmNp = stats(heavyWarm)
 
 console.log('\nspeedup pwsh   : ' + (sCold.median / sWarm.median).toFixed(1) + 'x')
 console.log('speedup python : ' + (sColdPy.median / sWarmPy.median).toFixed(1) + 'x')
-console.log('speedup numpy  : ' + (sColdNp.median / sWarmNp.median).toFixed(1) + 'x')
+if (hasNumpy) {
+  const sColdNp = stats(heavyCold)
+  const sWarmNp = stats(heavyWarm)
+  console.log('speedup numpy  : ' + (sColdNp.median / sWarmNp.median).toFixed(1) + 'x')
+}
 console.log('50 pwsh calls  : ' + fmt(sCold.median * 50) + ' -> ' + fmt(sWarm.median * 50))
 console.log('\nengine stats   : ' + JSON.stringify(getExecStats()))
 
