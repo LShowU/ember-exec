@@ -22,7 +22,10 @@ const META_CHARS = new Set(['|', '&', ';', '>', '<', '(', ')', '`', '$', '\n', '
 // Lookup table for the tokenizer's fast path: any of these characters in a
 // command means the simple "split on whitespace" interpretation is wrong.
 const SPECIAL_CODE = new Uint8Array(128)
-for (const ch of `"\\'|&;><()\`$\n\r`) SPECIAL_CODE[ch.charCodeAt(0)] = 1
+// NOTE: backslash is deliberately NOT in this set. This engine targets Windows,
+// where `ls C:\Users` must keep its backslashes; POSIX `\ ` escaping would turn
+// it into `C:Users`. Quotes still group arguments that contain spaces.
+for (const ch of `"'|&;><()\`$\n\r`) SPECIAL_CODE[ch.charCodeAt(0)] = 1
 const DEFAULT_OUTPUT_LIMIT = 512 * 1024
 
 /** Characters that make a command unsafe to interpret outside a real shell. */
@@ -63,13 +66,13 @@ export function tokenize(cmd) {
     const ch = src[i]
     if (quote) {
       if (ch === quote) { quote = null; continue }
-      if (ch === '\\' && quote === '"' && i + 1 < src.length) { cur += src[++i]; any = true; continue }
+      // Backslash is a literal inside quotes too: Windows paths (`"C:\a b"`)
+      // must survive untouched.
       cur += ch
       any = true
       continue
     }
     if (ch === "'" || ch === '"') { quote = ch; any = true; continue }
-    if (ch === '\\' && i + 1 < src.length) { cur += src[++i]; any = true; continue }
     if (META_CHARS.has(ch)) return null
     if (ch === ' ' || ch === '\t') {
       if (any) { out.push(cur); cur = ''; any = false }
