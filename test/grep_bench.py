@@ -76,7 +76,7 @@ def main():
         log = os.path.join(d, f"{label}.log")
 
         def run_rust():
-            return m_rust.call("ember_exec", {"op": "grep", "pattern": "line 12345",
+            return m_rust.call("ember", {"op": "grep", "pattern": "line 12345",
                                               "dir": d, "maxMatches": 10, "maxFileKB": 100000})
 
         def run_fast():

@@ -29,7 +29,7 @@ def call(args):
     global n
     n += 1
     p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": "tools/call",
-                              "params": {"name": "ember_exec", "arguments": args}}) + "\n")
+                              "params": {"name": "ember", "arguments": args}}) + "\n")
     p.stdin.flush()
     r = json.loads(p.stdout.readline())
     try:

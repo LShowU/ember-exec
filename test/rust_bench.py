@@ -47,7 +47,7 @@ def mcp_bench(exe, calls, label):
         for i in range(20):
             t0 = time.perf_counter()
             send({"jsonrpc": "2.0", "id": 100 + i, "method": "tools/call",
-                  "params": {"name": "ember_exec", "arguments": req}})
+                  "params": {"name": "ember", "arguments": req}})
             recv()
             times.append((time.perf_counter() - t0) * 1000)
         results[req["_label"]] = times

@@ -40,7 +40,7 @@ class Mcp:
     def call(self, args):
         self.n += 1
         self.send({"jsonrpc": "2.0", "id": self.n, "method": "tools/call",
-                   "params": {"name": "ember_exec", "arguments": args}})
+                   "params": {"name": "ember", "arguments": args}})
         return self.recv()
 
     def close(self):

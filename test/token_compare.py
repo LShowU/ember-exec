@@ -97,15 +97,15 @@ TASKS = [
 
 
 def main():
-    mn = Mcp(["node", os.path.join(REPO, "mcp", "server.mjs")])   # what dsh_exec runs today
+    mn = Mcp(["node", os.path.join(REPO, "mcp", "server.mjs")])   # what ember runs today
     mr = Mcp([RUST, "--mcp"])           # candidate
     mf = Mcp([FASTSH, "mcp"])           # reference
 
-    print(f"  {'task':20s} {'node(dsh_exec)':>16s} {'rust':>10s} {'fastsh':>10s}   rust vs node")
+    print(f"  {'task':20s} {'node(ember)':>16s} {'rust':>10s} {'fastsh':>10s}   rust vs node")
     tot_n = tot_r = tot_f = 0
     for label, kind, req_node, req_rust, req_fast in TASKS:
-        tn = text_of(mn.call("ember_exec", req_node))
-        tr = text_of(mr.call("ember_exec", req_rust))
+        tn = text_of(mn.call("ember", req_node))
+        tr = text_of(mr.call("ember", req_rust))
         tool = "run_batch" if kind == "batch" else "run"
         tf = text_of(mf.call(tool, req_fast))
         cn, cr, cf = toks(tn), toks(tr), toks(tf)

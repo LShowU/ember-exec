@@ -2,7 +2,7 @@
 /**
  * ember-exec MCP server (stdio transport, newline-delimited JSON-RPC 2.0).
  *
- * Exposes a single tool named `ember_exec` whose arguments are passed straight to
+ * Exposes a single tool named `ember` whose arguments are passed straight to
  * executeFast(). Long-running state (warm pools, named sessions, background jobs)
  * lives for the lifetime of this server process.
  *

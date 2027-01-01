@@ -53,7 +53,7 @@ def main():
             print(f"  {label:38s} ERROR {e}")
 
     print()
-    print("=== dsh_exec schema from the DSH plugin (exec-engine.js) ===")
+    print("=== ember schema from the DSH plugin (exec-engine.js) ===")
     # pull the schema literal out of the plugin and tokenize it
     src = os.path.join(r"E:\DSH\display\display\dsh-claude-style", "host", "exec-engine.js")
     with open(src, encoding="utf-8") as f:

@@ -74,8 +74,8 @@ def main():
     print(f"  {'N':>6s} {'rust':>7s} {'node':>7s} {'fastsh':>8s}")
     for n in (10, 100, 1000):
         d = os.path.join(ROOT, f"files{n}")
-        tr = toks(text_of(mr.call("ember_exec", {"op": "ls", "dir": d, "limit": 10})))
-        tn = toks(text_of(mn.call("ember_exec", {"op": "ls", "dir": d, "limit": 10})))
+        tr = toks(text_of(mr.call("ember", {"op": "ls", "dir": d, "limit": 10})))
+        tn = toks(text_of(mn.call("ember", {"op": "ls", "dir": d, "limit": 10})))
         tf = toks(text_of(mf.call("run", {"cmd": f"ls {d}"})))
         rows.append((f"ls {n}", tr, tn, tf))
         print(f"  {n:>6d} {tr:>7d} {tn:>7d} {tf:>8d}")
@@ -86,9 +86,9 @@ def main():
     for label, n in (("small", 100), ("medium", 10_000), ("large", 200_000)):
         d = os.path.join(ROOT, f"grep-{label}")
         log = os.path.join(d, f"{label}.log")
-        tr = toks(text_of(mr.call("ember_exec", {"op": "grep", "pattern": "line 12345",
+        tr = toks(text_of(mr.call("ember", {"op": "grep", "pattern": "line 12345",
                                                   "dir": d, "maxMatches": 10, "maxFileKB": 100000})))
-        tn = toks(text_of(mn.call("ember_exec", {"op": "grep", "pattern": "line 12345",
+        tn = toks(text_of(mn.call("ember", {"op": "grep", "pattern": "line 12345",
                                                   "dir": d, "maxMatches": 10, "maxFileKB": 100000})))
         tf = toks(text_of(mf.call("run", {"cmd": f'grep "line 12345" {log}'})))
         rows.append((f"grep {n}", tr, tn, tf))
@@ -99,8 +99,8 @@ def main():
     print(f"  {'lines':>8s} {'rust':>7s} {'node':>7s} {'fastsh':>8s}")
     for label, n in (("small", 100), ("medium", 10_000), ("large", 200_000)):
         log = os.path.join(ROOT, f"{label}.log")
-        tr = toks(text_of(mr.call("ember_exec", {"op": "tail", "file": log, "lines": 20})))
-        tn = toks(text_of(mn.call("ember_exec", {"op": "tail", "file": log, "lines": 20})))
+        tr = toks(text_of(mr.call("ember", {"op": "tail", "file": log, "lines": 20})))
+        tn = toks(text_of(mn.call("ember", {"op": "tail", "file": log, "lines": 20})))
         tf = toks(text_of(mf.call("run", {"cmd": f"tail -n 20 {log}"})))
         rows.append((f"tail {n}", tr, tn, tf))
         print(f"  {n:>8d} {tr:>7d} {tn:>7d} {tf:>8d}")
@@ -109,9 +109,9 @@ def main():
     print("=== batch of N echo (tokens) ===")
     print(f"  {'N':>6s} {'rust':>7s} {'node':>7s} {'fastsh':>8s}")
     for n in (1, 10, 100):
-        tr = toks(text_of(mr.call("ember_exec", {"op": "batch",
+        tr = toks(text_of(mr.call("ember", {"op": "batch",
                                                   "tasks": [{"lang": "sh", "code": f"echo {i}"} for i in range(n)]})))
-        tn = toks(text_of(mn.call("ember_exec", {"op": "batch",
+        tn = toks(text_of(mn.call("ember", {"op": "batch",
                                                  "tasks": [{"lang": "sh", "code": f"echo {i}"} for i in range(n)]})))
         tf = toks(text_of(mf.call("run_batch", {"cmds": [f"echo {i}" for i in range(n)]})))
         rows.append((f"batch {n}", tr, tn, tf))
@@ -122,8 +122,8 @@ def main():
     print(f"  {'N':>8s} {'rust':>7s} {'node':>7s} {'fastsh':>8s}")
     for n in (10, 1000, 100_000):
         code = f"print('\\n'.join(str(i) for i in range({n})))"
-        tr = toks(text_of(mr.call("ember_exec", {"lang": "python", "code": code})))
-        tn = toks(text_of(mn.call("ember_exec", {"lang": "python", "code": code})))
+        tr = toks(text_of(mr.call("ember", {"lang": "python", "code": code})))
+        tn = toks(text_of(mn.call("ember", {"lang": "python", "code": code})))
         tf = toks(text_of(mf.call("run", {"cmd": f'python -c "print(chr(10).join(str(i) for i in range({n})))"'})))
         rows.append((f"python {n}", tr, tn, tf))
         print(f"  {n:>8d} {tr:>7d} {tn:>7d} {tf:>8d}")

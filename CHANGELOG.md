@@ -48,7 +48,7 @@ First public release.
 - **Multi-language runner** — `pwsh`, `python`, `node`, `cmd`, with `cwd`, `timeoutMs` and
   `idleTimeoutMs`.
 - **CLI** — `ember-exec [options] <code...>`, plus `--json` (full request via stdin) and `--stats`.
-- **MCP server** — stdio transport exposing the `ember_exec` tool with the full argument schema.
+- **MCP server** — stdio transport exposing the `ember` tool with the full argument schema.
 - **Tool definition export** — `createToolDefinition()` for any host that wants to register the
   engine as a native tool.
 - **Docs & community** — landing page with benchmarks and architecture, `CONTRIBUTING.md`,

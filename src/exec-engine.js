@@ -991,7 +991,7 @@ const WARM_PYTHON_BOOT_SCRIPT = [
   '_base_sys_path = list(sys.path)',
   '_stateful_ns = {"__name__": "__main__", "__builtins__": __builtins__}',
   '_job_count = 0',
-  'sys.argv = ["<ember_exec>"]',
+  'sys.argv = ["<ember>"]',
   '_real_out.write("__EMBER_PY_READY__\\n")',
   '_real_out.flush()',
   'while True:',
@@ -1024,12 +1024,12 @@ const WARM_PYTHON_BOOT_SCRIPT = [
   '        else:',
   '            _saved_path = list(sys.path)',
   '            sys.path[:] = [_cur_dir] + [p for p in _base_sys_path if p != _cur_dir]',
-  '            sys.argv = ["<ember_exec>"]',
+  '            sys.argv = ["<ember>"]',
   '            _ns = {"__name__": "__main__", "__builtins__": __builtins__}',
   '        sys.stdin = io.StringIO("")',
   '        with contextlib.redirect_stdout(_out_proxy), contextlib.redirect_stderr(_err_proxy):',
   '            try:',
-  '                _compiled = compile(_code, "<ember_exec>", "exec")',
+  '                _compiled = compile(_code, "<ember>", "exec")',
   '                exec(_compiled, _ns)',
   '            except SystemExit as _se:',
   '                if _se.code is None:',
@@ -3471,7 +3471,7 @@ export function disposeExecEngine() {
 // ============================================================================
 // 6. Host-agnostic tool definition (wrap it in your own host / MCP server)
 // ============================================================================
-export const TOOL_NAME = 'ember_exec'
+export const TOOL_NAME = 'ember'
 
 export const TOOL_DESCRIPTION = [
   'Warm exec for agents. Run `code` (with `lang`: pwsh|python|sh) or a native `op`.',

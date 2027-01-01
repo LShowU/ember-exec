@@ -19,7 +19,7 @@ use std::io::{BufRead, Write};
 
 use crate::engine::{execute_fast, Engine};
 
-const TOOL_NAME: &str = "ember_exec";
+const TOOL_NAME: &str = "ember";
 
 fn tool_schema() -> Value {
     json!({
