@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/LShowU/ember-exec/actions/workflows/ci.yml"><img src="https://github.com/LShowU/ember-exec/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-ff7a1a?style=flat-square" alt="license"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-2f9e44?style=flat-square" alt="node">
   <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-3b82f6?style=flat-square" alt="platform">
@@ -15,6 +16,24 @@
 <p align="center">
   <b>PowerShell 668 ms → 16 ms</b> ｜ <b>Python 221 ms → 7 ms</b> ｜ <b>numpy 导入 471 ms → 1 ms</b>
 </p>
+
+<details>
+<summary>📑 目录</summary>
+
+- [性能：为什么是 Ember](#性能为什么是-ember)
+- [怎么做到的](#怎么做到的)
+- [三种用法](#三种用法)
+- [API 速查](#api-速查)
+- [环境变量](#环境变量)
+- [要求](#要求)
+- [安全提示](#安全提示)
+- [基准复现](#基准复现)
+- [常见问题](#常见问题)
+- [路线图](#路线图)
+- [社区与贡献](#社区与贡献)
+- [License](#license)
+
+</details>
 
 ---
 
@@ -160,6 +179,56 @@ disposeExecEngine()
 node test/selftest.mjs      # 功能自检（20/20）
 node bench/bench.mjs        # 性能基准（生成上面的表格）
 ```
+
+## 常见问题
+
+**和 `child_process.exec` 直接跑命令有什么区别？**
+`exec` 每次都要冷启动一个进程（PowerShell 668 ms、Python 221 ms），还要自己处理引号转义和
+UTF-8 乱码。Ember 把进程留着不关，调用只是往已存在的 stdin 写一个 Base64 帧 —— 往返 16 ms，
+零转义，并且变量、工作目录、venv 在命名会话里跨调用存活。
+
+**为什么 Node 不做池化？**
+Node 冷启动本身只有 ~107 ms，常驻一个 Node REPL 收益有限、还引入额外的进程管理复杂度，
+所以 `lang: "node"` 走一次性执行。我们宁愿把表格写实话。
+
+**能在 Linux / macOS 上用吗？**
+引擎本身是跨平台的（`pwsh` 在 PATH 上、`python3` 可用即可），Windows 是一等公民。
+CI 在 `ubuntu-latest` 和 `windows-latest` 上都会跑语法检查与 pwsh 冒烟测试。
+
+**会吃多少内存？**
+常驻池实测 RSS ≤ 96 MB（`getExecStats().maxWarmRssMB`），空闲超过 600 MB 的 Python 内核
+会被自动回收，命名会话空闲 10 分钟 GC。
+
+**会话卡住 / 状态脏了怎么办？**
+`executeFast({ op: 'session_close', session: '名字' })` 关掉重来，或传 `reset: true` 重置。
+`op: 'sessions'` 可以看到当前所有会话。
+
+**后台任务跑完了怎么拿结果？**
+`op: 'poll'` 会返回 `running: false` 和最终 `exitCode` / `output`，支持 `waitMs` 阻塞等待，
+也可以用 `stdoutOffset` 做增量读取。
+
+## 路线图
+
+- [x] v0.1.0 — 温热 pwsh / Python 池、命名会话、后台作业、原生原语、CLI、MCP
+- [ ] 发布到 npm（`ember-exec` 名字已占用，准备改用 scoped 包）
+- [ ] TypeScript 类型声明（`.d.ts`）
+- [ ] 更多原生原语（压缩包、文件监听、端口转发）
+- [ ] POSIX 一等公民（macOS / Linux 默认 shell 探测）
+- [ ] 可选的沙箱 / 命令白名单模式
+
+有想法？开个 [issue](https://github.com/LShowU/ember-exec/issues) 或用 [Discussions](https://github.com/LShowU/ember-exec/discussions) 聊。
+
+## 社区与贡献
+
+| | |
+| --- | --- |
+| 🤝 参与贡献 | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| 📜 行为准则 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) |
+| 🔒 安全策略 | [SECURITY.md](SECURITY.md) |
+| 💬 提问与讨论 | [Discussions](https://github.com/LShowU/ember-exec/discussions) |
+| 🐛 问题反馈 | [Issues](https://github.com/LShowU/ember-exec/issues) |
+| 📝 更新日志 | [CHANGELOG.md](CHANGELOG.md) |
+| 📖 引用本项目 | [CITATION.cff](CITATION.cff) |
 
 ## License
 

@@ -1,0 +1,65 @@
+name: 🐛 Bug report
+description: Something in ember-exec is not working as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! The fastest way to get it fixed is a
+        minimal, copy-pasteable reproduction.
+  - type: input
+    id: version
+    attributes:
+      label: ember-exec version
+      description: "`npm view ember-exec version`, or the commit SHA you are on"
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Other (please describe)
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node.js version
+      placeholder: "20.x"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: The smallest `executeFast()` request or CLI command that shows the problem.
+      render: js
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      placeholder: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: Paste the full JSON result (ok, exitCode, output, stderr, diagnosis).
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Logs, screenshots, workarounds you tried.
+    validations:
+      required: false

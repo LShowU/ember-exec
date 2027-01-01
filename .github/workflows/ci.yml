@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Syntax & smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Syntax check
+        run: npm run check
+      - name: CLI smoke test (pwsh pool)
+        shell: pwsh
+        run: |
+          $out = node bin/ember-exec.mjs "1+1" | ConvertFrom-Json
+          if (-not $out.ok) { throw "smoke test failed: $($out | ConvertTo-Json -Compress)" }
+          Write-Host "warm pwsh round trip: $($out.ms) ms"
+
+  test:
+    name: Selftest (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Run selftest
+        run: npm test
+
+  bench:
+    name: Benchmark (windows)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Run benchmark
+        run: node bench/bench.mjs >> $env:GITHUB_STEP_SUMMARY

@@ -1,0 +1,32 @@
+name: ✨ Feature request
+description: Suggest an idea, a new primitive, or a performance improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What are you trying to do, and what makes it painful today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should the request / `op` look like, and what should it return?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+  - type: input
+    id: perf
+    attributes:
+      label: Expected performance impact
+      description: Round-trip target, RSS, or what gets faster.
+      placeholder: "e.g. 10 ms warm round trip, no extra worker"
+    validations:
+      required: false

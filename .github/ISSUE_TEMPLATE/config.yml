@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 💬 Questions & ideas
+    url: https://github.com/LShowU/ember-exec/discussions
+    about: Ask usage questions or discuss ideas with the community.
+  - name: 🔒 Report a vulnerability
+    url: https://github.com/LShowU/ember-exec/security/advisories/new
+    about: Report security issues privately. Please do not open a public issue.
+  - name: 📖 Documentation
+    url: https://github.com/LShowU/ember-exec#readme
+    about: Quick start, API reference and benchmarks.

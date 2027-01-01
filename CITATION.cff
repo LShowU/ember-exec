@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use ember-exec in your research or project, please cite it as below."
+title: "ember-exec: always-warm execution engine for AI agents"
+abstract: >-
+  A zero-dependency execution engine that keeps PowerShell and Python workers alive,
+  giving AI agents millisecond round trips, stateful sessions, background jobs and
+  zero-shell native primitives.
+type: software
+authors:
+  - name: "LShowU"
+version: 0.1.0
+license: MIT
+repository-code: "https://github.com/LShowU/ember-exec"
+url: "https://github.com/LShowU/ember-exec"
+keywords:
+  - ai-agent
+  - agent-tools
+  - powershell
+  - python
+  - execution-engine
+  - mcp
+  - model-context-protocol
+  - warm-pool
