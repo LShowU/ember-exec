@@ -17,6 +17,9 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 use crate::output::{append_capped, format_streams, kill_tree};
 
+/// Matches the Node engine's MAX_WARM_PYTHON_WORKERS.
+const MAX_WARM_PYTHON_WORKERS: usize = 4;
+
 pub const WARM_PYTHON_BOOT_SCRIPT: &str = r#"import sys, os, io, gc, base64, traceback, contextlib
 _EMBER_STATEFUL = (os.environ.pop("EMBER_PY_STATEFUL", "0") == "1")
 _real_in = sys.stdin
@@ -706,33 +709,56 @@ impl PythonPool {
         if self.workers.is_empty() {
             self.push_worker(python_bin, false);
         }
-        // pick a free worker
-        let mut chosen: Option<(Arc<AsyncMutex<WarmPythonWorker>>, Arc<std::sync::atomic::AtomicBool>)> = None;
-        for i in 0..self.workers.len() {
-            if !self.busy[i].swap(true, std::sync::atomic::Ordering::SeqCst) {
-                chosen = Some((self.workers[i].clone(), self.busy[i].clone()));
-                break;
-            }
-        }
-        let (worker, busy) = match chosen {
+        let (worker, busy) = match self.pick(python_bin) {
             Some(x) => x,
             None => {
                 let (w, b, _d) = self.push_worker(python_bin, true);
                 (w, b)
             }
         };
-        self.hits += 1;
         let mut guard = worker.lock().await;
         let _ = guard.wait_ready(8000).await;
         let res = guard.run(code, &opts).await;
         guard.busy = false;
         drop(guard);
         busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.after_run(python_bin);
+        res
+    }
+
+    /// Pick a free python worker without holding the pool lock during the run.
+    pub fn pick(
+        &mut self,
+        python_bin: &str,
+    ) -> Option<(Arc<AsyncMutex<WarmPythonWorker>>, Arc<std::sync::atomic::AtomicBool>)> {
+        self.prune();
+        for i in 0..self.workers.len() {
+            if !self.busy[i].swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.hits += 1;
+                return Some((self.workers[i].clone(), self.busy[i].clone()));
+            }
+        }
+        if self.workers.len() < MAX_WARM_PYTHON_WORKERS {
+            let (w, b, _d) = self.push_worker(python_bin, true);
+            return Some((w, b));
+        }
+        None
+    }
+
+    /// Spawn an extra worker past the cap (deadline fallback).
+    pub fn pick_any(
+        &mut self,
+        python_bin: &str,
+    ) -> (Arc<AsyncMutex<WarmPythonWorker>>, Arc<std::sync::atomic::AtomicBool>) {
+        let (w, b, _d) = self.push_worker(python_bin, true);
+        (w, b)
+    }
+
+    pub fn after_run(&mut self, python_bin: &str) {
         self.prune();
         if self.workers.is_empty() {
             self.push_worker(python_bin, false);
         }
-        res
     }
 
     pub fn max_rss_mb(&mut self) -> f64 {

@@ -7,6 +7,7 @@ mod diagnose;
 mod engine;
 mod jobs;
 mod mcp;
+mod server;
 mod oneshot;
 mod ops;
 mod output;
@@ -71,6 +72,7 @@ fn main() {
     let mut read_json_stdin = false;
     let mut show_stats = false;
     let mut mcp_mode = false;
+    let mut server_mode = false;
     let mut rest: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -85,6 +87,7 @@ fn main() {
         };
         match a {
             "--mcp" => mcp_mode = true,
+            "--server" => server_mode = true,
             "--raw" => raw_out = true,
             "--json" => read_json_stdin = true,
             "--stats" => show_stats = true,
@@ -202,6 +205,15 @@ fn main() {
             eprintln!("ember-exec mcp: {}", e);
             std::process::exit(1);
         }
+        return;
+    }
+
+    // Persistent stdio server used by the DSH plugin bridge.
+    if server_mode {
+        let engine = std::sync::Arc::new(Engine::new());
+        let e2 = engine.clone();
+        rt.block_on(async move { server::serve(e2).await });
+        let _ = rt.block_on(async { engine.dispose().await });
         return;
     }
 

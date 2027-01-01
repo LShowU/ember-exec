@@ -67,7 +67,10 @@ while ($null -ne ($__line = [Console]::In.ReadLine())) {
   [Console]::Out.Flush()
 }"#;
 
-const MAX_WARM_WORKERS: usize = 3;
+const MAX_WARM_WORKERS: usize = 6;
+/// Idle workers beyond the first are disposed after this long, so a burst of
+/// concurrent calls does not leave a pile of ~100MB pwsh processes behind.
+const IDLE_TRIM_SECS: u64 = 60;
 const MAX_WARM_RSS_MB: f64 = 300.0;
 
 pub fn resolve_pwsh_binary() -> (String, bool) {
@@ -523,6 +526,7 @@ pub struct PwshPool {
     workers: Vec<Arc<AsyncMutex<WarmPwshWorker>>>,
     busy: Vec<Arc<AtomicBool>>,
     dead: Vec<Arc<AtomicBool>>,
+    last_used: Vec<Instant>,
     pub hits: u64,
     pub cold: u64,
 }
@@ -533,6 +537,7 @@ impl PwshPool {
             workers: Vec::new(),
             busy: Vec::new(),
             dead: Vec::new(),
+            last_used: Vec::new(),
             hits: 0,
             cold: 0,
         }
@@ -546,6 +551,28 @@ impl PwshPool {
                 self.workers.remove(i);
                 self.busy.remove(i);
                 self.dead.remove(i);
+                self.last_used.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Dispose idle workers past the first so a burst does not pin memory.
+    fn trim_idle(&mut self) {
+        let now = Instant::now();
+        let mut i = 0;
+        while i < self.workers.len() && self.workers.len() > 1 {
+            let idle = now.duration_since(self.last_used[i])
+                > Duration::from_secs(IDLE_TRIM_SECS);
+            if idle && !self.busy[i].load(Ordering::SeqCst) {
+                if let Ok(mut g) = self.workers[i].try_lock() {
+                    g.dispose();
+                }
+                self.workers.remove(i);
+                self.busy.remove(i);
+                self.dead.remove(i);
+                self.last_used.remove(i);
             } else {
                 i += 1;
             }
@@ -562,6 +589,7 @@ impl PwshPool {
         self.workers.push(w.clone());
         self.busy.push(busy.clone());
         self.dead.push(dead.clone());
+        self.last_used.push(Instant::now());
         self.cold += 1;
         (w, busy, dead)
     }
@@ -573,41 +601,63 @@ impl PwshPool {
         }
     }
 
-    pub async fn run(&mut self, bin: &str, code: &str, opts: RunOpts) -> Value {
+    /// Pick a free worker **without holding the pool lock across the run**.
+    ///
+    /// The old `run()` kept the pool mutex for the whole command, so concurrent
+    /// callers serialised even though the pool has room for several workers.
+    /// Returns (worker, busy_flag); `None` means every worker is busy.
+    pub fn pick(&mut self, bin: &str) -> Option<(Arc<AsyncMutex<WarmPwshWorker>>, Arc<AtomicBool>)> {
         self.prune();
+        self.trim_idle();
+        for i in 0..self.workers.len() {
+            if !self.busy[i].swap(true, Ordering::SeqCst) {
+                self.hits += 1;
+                self.last_used[i] = Instant::now();
+                return Some((self.workers[i].clone(), self.busy[i].clone()));
+            }
+        }
+        if self.workers.len() < MAX_WARM_WORKERS {
+            let (w, busy, _dead) = self.push_worker(bin, true);
+            return Some((w, busy));
+        }
+        None
+    }
+
+    /// Last-resort: spawn an extra worker past the cap (used after the wait
+    /// deadline expires so a caller is never blocked indefinitely).
+    pub fn pick_any(&mut self, bin: &str) -> (Arc<AsyncMutex<WarmPwshWorker>>, Arc<AtomicBool>) {
+        let (w, busy, _dead) = self.push_worker(bin, true);
+        (w, busy)
+    }
+
+    /// Housekeeping after a run: drop dead workers, keep at least one alive.
+    pub fn after_run(&mut self, bin: &str) {
+        self.prune();
+        if self.workers.is_empty() {
+            self.push_worker(bin, false);
+        }
+    }
+
+    pub async fn run(&mut self, bin: &str, code: &str, opts: RunOpts) -> Value {
         let deadline = Instant::now() + Duration::from_millis(opts.timeout_ms.max(1000));
         loop {
-            // find a free worker
-            for i in 0..self.workers.len() {
-                if !self.busy[i].swap(true, Ordering::SeqCst) {
-                    let w = self.workers[i].clone();
-                    let busy = self.busy[i].clone();
-                    self.hits += 1;
-                    let mut guard = w.lock().await;
-                    let _ = guard.wait_ready(8000).await;
-                    let res = guard.run(code, &opts).await;
-                    busy.store(false, Ordering::SeqCst);
-                    drop(guard);
-                    self.prune();
-                    if self.workers.is_empty() {
-                        self.push_worker(bin, false);
-                    }
-                    return res;
-                }
-            }
-            if self.workers.len() < MAX_WARM_WORKERS {
-                let (w, busy, _dead) = self.push_worker(bin, true);
+            if let Some((w, busy)) = self.pick(bin) {
                 let mut guard = w.lock().await;
                 let _ = guard.wait_ready(8000).await;
                 let res = guard.run(code, &opts).await;
+                drop(guard);
                 busy.store(false, Ordering::SeqCst);
+                self.after_run(bin);
                 return res;
             }
             if Instant::now() >= deadline {
-                let (w, _busy, _dead) = self.push_worker(bin, true);
+                let (w, busy) = self.pick_any(bin);
                 let mut guard = w.lock().await;
                 let _ = guard.wait_ready(8000).await;
-                return guard.run(code, &opts).await;
+                let res = guard.run(code, &opts).await;
+                drop(guard);
+                busy.store(false, Ordering::SeqCst);
+                return res;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -620,5 +670,6 @@ impl PwshPool {
         }
         self.busy.clear();
         self.dead.clear();
+        self.last_used.clear();
     }
 }

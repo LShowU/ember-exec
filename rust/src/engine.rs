@@ -2,7 +2,9 @@
 //! contract.
 
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::builtins;
@@ -371,8 +373,32 @@ async fn execute_fast_inner(engine: &Engine, req: &Value) -> Value {
             let r = mgr.run_python(&session, &code, opts, &bin, reset).await;
             return crate::diagnose::attach(r, req);
         }
-        let mut pool = engine.python_pool.lock().await;
-        let r = pool.run(&bin, &code, opts).await;
+        // Pick a worker under a short lock; the command itself runs without
+        // holding the pool lock, so concurrent calls really run concurrently.
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1000));
+        let (worker, busy) = loop {
+            let picked = {
+                let mut pool = engine.python_pool.lock().await;
+                pool.pick(&bin)
+            };
+            if let Some(x) = picked {
+                break x;
+            }
+            if Instant::now() >= deadline {
+                let mut pool = engine.python_pool.lock().await;
+                break pool.pick_any(&bin);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let mut g = worker.lock().await;
+        let _ = g.wait_ready(8000).await;
+        let r = g.run(&code, &opts).await;
+        drop(g);
+        busy.store(false, Ordering::SeqCst);
+        {
+            let mut pool = engine.python_pool.lock().await;
+            pool.after_run(&bin);
+        }
         return crate::diagnose::attach(r, req);
     }
 
@@ -393,8 +419,31 @@ async fn execute_fast_inner(engine: &Engine, req: &Value) -> Value {
             let r = mgr.run_pwsh(&session, &code, opts, &bin, reset).await;
             return crate::diagnose::attach(r, req);
         }
-        let mut pool = engine.pwsh_pool.lock().await;
-        let r = pool.run(&bin, &code, opts).await;
+        // Same as the python path: short lock to pick, no lock during the run.
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1000));
+        let (worker, busy) = loop {
+            let picked = {
+                let mut pool = engine.pwsh_pool.lock().await;
+                pool.pick(&bin)
+            };
+            if let Some(x) = picked {
+                break x;
+            }
+            if Instant::now() >= deadline {
+                let mut pool = engine.pwsh_pool.lock().await;
+                break pool.pick_any(&bin);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let mut g = worker.lock().await;
+        let _ = g.wait_ready(8000).await;
+        let r = g.run(&code, &opts).await;
+        drop(g);
+        busy.store(false, Ordering::SeqCst);
+        {
+            let mut pool = engine.pwsh_pool.lock().await;
+            pool.after_run(&bin);
+        }
         return crate::diagnose::attach(r, req);
     }
 
