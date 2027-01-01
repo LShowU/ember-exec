@@ -1,6 +1,6 @@
 {
   "name": "ember-exec",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Always-warm execution engine for AI agents — persistent PowerShell/Python worker pools, stateful sessions, background jobs and zero-shell native primitives. 40x faster than one-shot shells.",
   "type": "module",
   "main": "./src/exec-engine.js",
@@ -56,3 +56,4 @@
     "url": "https://github.com/LShowU/ember-exec/issues"
   }
 }
+

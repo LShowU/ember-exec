@@ -28,6 +28,7 @@ import crypto from 'node:crypto'
 import os from 'node:os'
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
+import { runBuiltin, tokenize, BUILTIN_NAMES } from './builtins.js'
 
 const TMP_DIR = process.env.EMBER_TMP || path.join(os.tmpdir(), 'ember')
 const PROXY_CONFIG_PATH = process.env.EMBER_PROXY_CONFIG || ''
@@ -55,6 +56,11 @@ function yieldLoop() {
   return new Promise((r) => setImmediate(r))
 }
 
+/** True when `code` is a single plain command with no shell metacharacters. */
+function isSimpleCommand(code) {
+  return tokenize(String(code || '').trim()) !== null
+}
+
 const stats = {
   calls: 0,
   warmHits: 0,
@@ -65,6 +71,7 @@ const stats = {
   pythonColdSpawns: 0,
   memRecycled: 0,
   nativeOps: 0,
+  builtinHits: 0,
   bgStarted: 0,
   autoDetached: 0,
   timeoutsKilled: 0,
@@ -366,6 +373,7 @@ class WarmPwshWorker {
     this.errBuf = ''
     this.lastRssMB = 0
     this.lastUsedAt = Date.now()
+    this.warmed = false
     this._spawn()
   }
 
@@ -636,6 +644,7 @@ class WarmPwshPool {
     this.workers = []
     this.disposed = false
     this.exitHookInstalled = false
+    this._waiters = []
   }
 
   _installExitHook() {
@@ -662,36 +671,76 @@ class WarmPwshPool {
     }
   }
 
-  async run(code, opts) {
+  /**
+   * Spawn up to `n` workers, wait until they are ready, and absorb the cost of
+   * the very first command (a fresh pwsh compiles its boot script on the first
+   * job: ~350 ms, versus ~15 ms afterwards). Used before a batch so N concurrent
+   * tasks reuse N already-warm shells instead of paying N cold starts.
+   */
+  async ensureWarm(n) {
+    if (this.disposed) return
     this._installExitHook()
     this.workers = this.workers.filter((w) => !w.dead)
-    let worker = this.workers.find((w) => !w.busy && w.ready)
+    const want = Math.max(1, Math.min(Number(n) || 1, MAX_WARM_WORKERS))
+    while (this.workers.length < want) this.workers.push(new WarmPwshWorker())
+    await Promise.all(this.workers.filter((w) => !w.dead).map(async (w) => {
+      await w.waitReady().catch(() => {})
+      if (w.warmed || w.dead) return
+      w.warmed = true
+      try { await w.run('1', { timeoutMs: 15_000, idleTimeoutMs: 15_000 }) } catch {}
+    }))
+  }
+
+  _notifyFree() {
+    const waiters = this._waiters
+    this._waiters = []
+    for (const fn of waiters) {
+      try { fn() } catch {}
+    }
+  }
+
+  async run(code, opts) {
+    this._installExitHook()
+    const deadline = Date.now() + Math.max(1000, Number(opts?.timeoutMs) || 30_000)
+    let worker = null
     let isOverflow = false
-    if (worker) {
-      worker.busy = true
-      stats.warmHits++
-    } else {
+    for (;;) {
+      this.workers = this.workers.filter((w) => !w.dead)
+      worker = this.workers.find((w) => !w.busy && w.ready)
+      if (worker) {
+        worker.busy = true
+        stats.warmHits++
+        break
+      }
       worker = this.workers.find((w) => !w.busy)
       if (worker) {
         worker.busy = true
-      } else if (this.workers.length < MAX_WARM_WORKERS) {
+        break
+      }
+      if (this.workers.length < MAX_WARM_WORKERS) {
         worker = new WarmPwshWorker()
         worker.busy = true
         this.workers.push(worker)
-      } else {
-        await new Promise((r) => setTimeout(r, 40))
-        worker = this.workers.find((w) => !w.busy)
-        if (worker) worker.busy = true
-        else {
-          worker = new WarmPwshWorker()
-          worker.busy = true
-          isOverflow = true
-        }
+        break
       }
+      if (Date.now() >= deadline) {
+        // Still nothing free after the caller's budget: isolate the overflow so
+        // a stuck warm worker cannot block this call forever.
+        worker = new WarmPwshWorker()
+        worker.busy = true
+        isOverflow = true
+        break
+      }
+      // Queue behind the busy warm workers instead of paying a cold start.
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 250)
+        this._waiters.push(() => { clearTimeout(timer); resolve() })
+      })
     }
     try {
       return await worker.run(code, opts)
     } finally {
+      this._notifyFree()
       if (isOverflow) {
         worker.dispose()
       } else if (worker.dead && !this.disposed) {
@@ -1736,7 +1785,7 @@ function buildSpawnSpec(lang, code, env = null, opts = {}) {
   let tempFile = null
   const childEnv = { ...process.env, ...(env && typeof env === 'object' ? env : {}) }
 
-  if (lang === 'pwsh' || lang === 'powershell' || lang === 'ps') {
+  if (lang === 'pwsh' || lang === 'powershell' || lang === 'ps' || lang === 'sh' || lang === 'posix' || lang === 'bash' || lang === 'builtin') {
     bin = PWSH_BIN.bin
     delete childEnv.ELECTRON_RUN_AS_NODE
     const wrapped = [
@@ -3141,6 +3190,18 @@ export async function executeFast(req = {}) {
   }
   if (op === 'batch' && Array.isArray(req.tasks)) {
     const t0 = performance.now()
+    // Pre-warm the shell pool to the batch width so concurrent tasks reuse warm
+    // workers instead of each paying a cold start. Tasks that cannot use a warm
+    // worker simply queue behind it (see WarmPwshPool.run).
+    const shellTasks = req.tasks.filter((t) => {
+      const l = String((t && t.lang) || req.lang || 'pwsh').toLowerCase()
+      // Only explicitly PowerShell tasks justify pre-warming the pool: `sh`
+      // tasks are usually served by the in-process builtins and never touch it.
+      return l === 'pwsh' || l === 'powershell' || l === 'ps'
+    }).length
+    if (shellTasks > 0) {
+      try { await pwshPool.ensureWarm(Math.min(shellTasks, MAX_WARM_WORKERS)) } catch {}
+    }
     const results = await Promise.all(req.tasks.map((t) => executeFast(t)))
     return { ok: results.every((r) => r.ok), op: 'batch', count: results.length, ms: Math.round(performance.now() - t0), results }
   }
@@ -3151,6 +3212,7 @@ export async function executeFast(req = {}) {
   }
   const lang = String(req.lang || 'pwsh').toLowerCase().trim()
   const isPython = lang === 'python' || lang === 'py'
+  const isPosix = lang === 'sh' || lang === 'posix' || lang === 'builtin' || lang === 'bash'
   const { timeoutMs, idleTimeoutMs, adaptiveHeavy } = inferAdaptiveTimeouts(code, req)
   const explicitCwd = Boolean(req.cwd && String(req.cwd).trim())
   const explicitPythonBin = Boolean(req.pythonBin && String(req.pythonBin).trim())
@@ -3170,6 +3232,50 @@ export async function executeFast(req = {}) {
   const wantDetach = isPython
     ? req.detachOnTimeout === true
     : (req.detachOnTimeout === true || (req.detachOnTimeout !== false && adaptiveHeavy && !req.session))
+
+  // ---- in-process POSIX builtins (fastsh-style) --------------------------
+  // A simple command whose head is a builtin runs right here, with no shell
+  // round trip at all (~0.05 ms instead of ~15 ms). A single command that is
+  // not a builtin falls through to the warm shell, which can still run an
+  // external program. Anything compound (pipe, redirect, variable) is rejected
+  // with a clear error instead of silently running under PowerShell rules.
+  if (isPosix && !req.session && !wantBg && !wantDetach) {
+    const builtin = await runBuiltin(code, { cwd: opts.cwd, maxChars: opts.maxChars })
+    if (builtin) {
+      stats.builtinHits++
+      const formatted = formatStreams(builtin.output, builtin.stderr, {
+        maxLines: opts.maxLines,
+        maxChars: opts.maxChars,
+      })
+      return attachDiagnosis(
+        {
+          ok: builtin.ok,
+          lang: 'sh',
+          builtin: true,
+          command: builtin.builtin,
+          argv: builtin.argv,
+          exitCode: builtin.exitCode,
+          ms: builtin.ms,
+          output: formatted.output,
+          ...(formatted.stderr ? { stderr: formatted.stderr } : {}),
+          truncated: builtin.truncated || formatted.truncated,
+          totalLines: builtin.totalLines,
+        },
+        req,
+      )
+    }
+    // Not a builtin: only a plain single command may fall through (the warm
+    // shell will run the external program). Compound syntax is rejected so the
+    // user never silently gets PowerShell semantics from a POSIX command.
+    if (!isSimpleCommand(code)) {
+      return {
+        ok: false,
+        lang: 'sh',
+        error: `lang "sh" only supports single builtin commands (${BUILTIN_NAMES.join(', ')}) or a plain external command. ` +
+          'Pipes, redirects, variables and multiple statements are not supported — use lang "pwsh" for those.',
+      }
+    }
+  }
 
   // Background or auto-detachable long commands always run in an isolated managed child process
   if (wantBg || wantDetach) {
@@ -3203,7 +3309,7 @@ export async function executeFast(req = {}) {
     return attachDiagnosis(await pythonPool.run(code, opts), req)
   }
 
-  if (lang === 'pwsh' || lang === 'powershell' || lang === 'ps') {
+  if (lang === 'pwsh' || lang === 'powershell' || lang === 'ps' || isPosix) {
     if (req.session) {
       return attachDiagnosis(
         await namedSessionManager.run(req.session, code, opts, { explicitCwd, reset: Boolean(req.reset) }),
@@ -3270,7 +3376,7 @@ export const TOOL_DESCRIPTION = [
 
 export const TOOL_PARAMETERS = {
   command: { type: 'string', description: 'Command or full multi-line script to run (no escaping needed)' },
-  lang: { type: 'string', description: 'Language: "pwsh" (default) | "python" (warm kernel + auto .venv) | "node" | "cmd"' },
+  lang: { type: 'string', description: 'Language: "pwsh" (default, warm PowerShell pool) | "sh" (in-process POSIX builtins: echo/cat/ls/grep/wc/head/tail/sort/mkdir/rm/cp/mv/touch… zero process, ~0.05 ms; unknown commands fall back to pwsh) | "python" (warm kernel + auto .venv) | "node" | "cmd"' },
   cwd: { type: 'string', description: 'Absolute working directory (named sessions keep the previous cwd when omitted)' },
   pythonBin: { type: 'string', description: 'Optional (lang="python"): explicit python.exe path, overriding auto .venv discovery' },
   session: { type: 'string', description: 'Optional: named stateful session (pwsh or python); persists cwd/venv/variables; idle 10 min GC' },
@@ -3313,6 +3419,17 @@ export const TOOL_PARAMETERS = {
   stdoutOffset: { type: 'number', description: 'op=poll incremental stdout offset' },
   stderrOffset: { type: 'number', description: 'op=poll incremental stderr offset' },
   tasks: { type: 'array', description: 'op=batch array of concurrent task objects', items: { type: 'object', additionalProperties: true } },
+}
+
+/**
+ * Warm one shell worker as soon as the engine is imported, so the very first
+ * tool call does not pay the pwsh cold start (~400 ms) plus its first-command
+ * compile (~350 ms). Set EMBER_NO_PREWARM=1 to skip it (tests, CI).
+ */
+if (process.env.EMBER_NO_PREWARM !== '1') {
+  try {
+    pwshPool.ensureWarm(1).catch(() => {})
+  } catch {}
 }
 
 /** Build a plain tool definition object (name/description/parameters/execute) for any host. */

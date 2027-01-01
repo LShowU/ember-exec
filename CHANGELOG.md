@@ -4,6 +4,27 @@ All notable changes to **ember-exec** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] — 2027-01-01
+
+### Added
+
+- **In-process POSIX builtins (`lang: "sh"`)** — 34 commands (echo / pwd / cat / ls / grep / wc /
+  head / tail / sort / uniq / cut / tr / nl / rev / mkdir / rm / cp / mv / touch / basename /
+  dirname / hostname / whoami / date / sleep / seq / stat / du / which / test …) executed in Node
+  with **no child shell at all**. ~0.05 ms per call, i.e. 200–300× faster than a warm pwsh round
+  trip. Quoting, globs and exit codes are POSIX; pipes / redirects / variables are rejected with a
+  clear message instead of silently running under PowerShell semantics.
+- **Batch pool pre-warm** — `op: "batch"` now spawns the shell workers up front and queues tasks
+  behind them, instead of paying a cold start per overflow task. A batch of 10 PowerShell tasks
+  went from ~720 ms to ~70 ms steady state (first batch still pays the one-time warm-up).
+- **First-command warm-up** — a freshly spawned worker absorbs the ~350 ms first-command compile
+  during `ensureWarm`, and one worker is pre-warmed at import, so the first real tool call is fast.
+- **`stats.builtinHits`** — how many calls were served without touching a shell.
+
+### Changed
+
+- `lang: "sh"` / `"posix"` / `"bash"` / `"builtin"` are now recognised aliases.
+
 ## [0.1.0] — 2026-12-31
 
 First public release.

@@ -64,6 +64,7 @@ Ember 把进程留着不关。**你只为命令本身付费，不再为启动付
 | | 数字 | 含义 |
 | --- | --- | --- |
 | 往返延迟 | **16 ms** | 温热 pwsh 调用（p95 19 ms） |
+| 内建命令 | **0.05 ms** | `lang: "sh"` 进程内执行（echo/pwd/cat/ls/grep…） |
 | Python 内核 | **7 ms** | 温热内核调用（p95 11 ms） |
 | 内存占用 | **≤ 96 MB** | 常驻池实际 RSS，空闲 600 MB 自动回收 |
 
@@ -92,6 +93,7 @@ Ember 把进程留着不关。**你只为命令本身付费，不再为启动付
 6. **流式输出与取消** — 传 `onOutput` 实时拿到分块输出（pwsh / python / 后台作业都支持）；传 `signal` 可随时中止命令，返回 `cancelled: true`。
 6. **结构化判错** — 失败时附带一行高置信度 `diagnosis`（缺模块、端口冲突、命令不存在、文件锁、PS 5.1 语法、网络错误），成功时零噪声。
 7. **零 Shell 原生原语** — `ls | tail | find | grep | proc | http | ports | json | env | diff | batch` 直接返回结构化 JSON，只读探测可用 `batch` 一次并发完成。
+8. **进程内建命令（fastsh 风格）** — `lang: "sh"` 时，`echo` / `pwd` / `cat` / `ls` / `grep` / `wc` / `head` / `tail` / `sort` / `uniq` / `cut` / `tr` / `nl` / `mkdir` / `rm` / `cp` / `mv` / `touch` / `basename` / `dirname` / `stat` / `du` / `which` / `test` 等 34 个命令直接在 Node 里执行，**不启动任何 shell**，耗时约 0.05 ms（比温热 pwsh 快 200-300 倍）。管道、重定向、变量等复合语法会被明确拒绝并提示改用 `lang: "pwsh"`，绝不会静默按 PowerShell 语义执行。
 
 ## 三种用法
 
@@ -146,7 +148,7 @@ disposeExecEngine()
 | 字段 | 说明 |
 | --- | --- |
 | `command` / `code` | 要执行的命令或完整多行脚本 |
-| `lang` | `pwsh`（默认）\| `python` \| `node` \| `cmd` |
+| `lang` | `pwsh`（默认）\| `sh`（内建 POSIX 命令，零进程）\| `python` \| `node` \| `cmd` |
 | `cwd` | 工作目录（命名会话省略则延续上次目录） |
 | `pythonBin` | 显式指定 python 路径，覆盖 `.venv` 自动发现 |
 | `session` / `reset` | 命名会话 / 重置会话 |
