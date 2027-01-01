@@ -3,6 +3,7 @@
  * jobs, native primitives and failure diagnosis. Run with:  node test/selftest.mjs
  */
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { executeFast, getExecStats, disposeExecEngine } from '../src/exec-engine.js'
 
@@ -26,6 +27,17 @@ check('python named session persists globals', p1.ok && p2.ok && p2.output.trim(
 // 3. warm latency on a repeat call
 const w1 = await executeFast({ command: '1+1', lang: 'pwsh' })
 check('warm pwsh call under 2s', w1.ok && w1.ms < 2000, 'ms=' + w1.ms)
+
+// 3b. the very first warm call of a *fresh* process must answer too. The prewarm
+//     scheduled at import time used to race with it: it ran its own warm-up job on
+//     the worker the first caller had already claimed, overwriting activeJob and
+//     leaving that caller to time out with empty output (the CLI smoke test path).
+{
+  const r = spawnSync(process.execPath, [path.join(ROOT, 'bin', 'ember-exec.mjs'), '1+1'], { encoding: 'utf8', timeout: 40_000 })
+  let j = null
+  try { j = JSON.parse(r.stdout) } catch {}
+  check('fresh CLI process: first warm call answers', Boolean(j && j.ok && String(j.output).trim() === '2'), 'ms=' + (j && j.ms) + ' ' + String(r.stdout || r.stderr || '').slice(0, 120))
+}
 
 // 4. native primitives
 const ls = await executeFast({ op: 'ls', dir: ROOT })

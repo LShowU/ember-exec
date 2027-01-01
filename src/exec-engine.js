@@ -516,6 +516,9 @@ class WarmPwshWorker {
   }
 
   async run(code, { cwd = '', timeoutMs = 30_000, idleTimeoutMs = 20_000, maxLines = 100, maxChars = 8000, sessionName = null, onOutput = null, signal = null } = {}) {
+    // One job at a time: a second concurrent run() on the same shell would overwrite
+    // activeJob and leave the first caller waiting for a sentinel nobody reads.
+    if (this.activeJob) throw new Error('Warm pwsh worker already has an active job')
     this.busy = true
     try {
       await this.waitReady()
@@ -691,7 +694,11 @@ class WarmPwshPool {
     while (this.workers.length < want) this.workers.push(new WarmPwshWorker())
     await Promise.all(this.workers.filter((w) => !w.dead).map(async (w) => {
       await w.waitReady().catch(() => {})
-      if (w.warmed || w.dead) return
+      // A real job may already have claimed this worker while we were waiting for
+      // it to become ready (the prewarm at import time races with the very first
+      // call). Warming a busy worker would run a second job on the same shell and
+      // orphan the first one — never do that; the real job warms it anyway.
+      if (w.warmed || w.dead || w.busy) return
       w.warmed = true
       try { await w.run('1', { timeoutMs: 15_000, idleTimeoutMs: 15_000 }) } catch {}
     }))
