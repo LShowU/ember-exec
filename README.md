@@ -141,6 +141,23 @@ disposeExecEngine()
 
 只暴露一个工具 `ember_exec`，参数与库 API 一致。温热池、命名会话、后台作业的生命周期 = 该服务器进程的生命周期。
 
+### 4. Rust 引擎（原生二进制）
+
+同一套协议的 Rust 实现，**不需要 Node**：单文件二进制，冷启动 ~15 ms（Node 版 ~125 ms）。
+
+```bash
+cd rust && cargo build --release
+./target/release/ember-exec '1+1'
+./target/release/ember-exec --lang python 'print(1+1)'
+./target/release/ember-exec --op find --dir . --pattern '*.json' --raw
+./target/release/ember-exec --mcp          # MCP stdio 服务器
+```
+
+CLI 参数名与 Node 版完全一致（`--lang` / `--op` / `--cwd` / `--session` / `--json` 等），
+`executeFast` 的返回字段也逐一对齐。详见 [rust/README.md](rust/README.md)。
+
+一致性测试：`python test/parity.py` + `python test/parity2.py` → 32/32 与 Node 版逐字段一致。
+
 ## API 速查
 
 `executeFast(req)` 返回 JSON：`ok`、`exitCode`、`ms`、`output`、`stderr`、`truncated`、`totalLines`、`fullLogPath`、`diagnosis`。

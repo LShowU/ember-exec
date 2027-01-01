@@ -1,0 +1,28 @@
+[package]
+name = "ember-exec"
+version = "0.2.0"
+edition = "2021"
+description = "Always-warm execution engine for AI agents — single native binary"
+license = "MIT"
+
+[[bin]]
+name = "ember-exec"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+regex = "1"
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+memchr = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
