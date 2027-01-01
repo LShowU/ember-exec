@@ -8,40 +8,29 @@
  *
  * Performance notes:
  *   - Requests are handled CONCURRENTLY (no global queue). A serial queue made
- *     N parallel tool calls cost N × latency; fastsh-style batching needs
- *     parallelism.
+ *     N parallel tool calls cost N × latency.
  *   - The stdio line splitter is hand-rolled instead of `readline`, and the
  *     response envelope is assembled with a single JSON.stringify of the payload
  *     (no double escaping).
+ *   - The engine is imported LAZILY. `initialize` is answered before the engine
+ *     module is parsed, which is what keeps handshake latency low; the import
+ *     happens on the first `tools/list` / `tools/call` instead.
  *
  * Example MCP client config:
  *   { "mcpServers": { "ember-exec": { "command": "node", "args": ["/path/to/mcp/server.mjs"] } } }
  */
 import fs from 'node:fs'
-import {
-  executeFast,
-  disposeExecEngine,
-  TOOL_NAME,
-  TOOL_DESCRIPTION,
-  TOOL_PARAMETERS,
-} from '../src/exec-engine.js'
 
 const SERVER_INFO = { name: 'ember-exec', version: '0.2.0' }
-const INPUT_SCHEMA = {
-  type: 'object',
-  properties: TOOL_PARAMETERS,
-  additionalProperties: true,
-}
 const RESULT_PREFIX = '{"jsonrpc":"2.0","id":'
 const RESULT_MID = ',"result":{"content":[{"type":"text","text":'
 const RESULT_TAIL = '}],"isError":false}}\n'
 
-function sendResult(id, text) {
-  write(RESULT_PREFIX + JSON.stringify(id) + RESULT_MID + JSON.stringify(text) + RESULT_TAIL)
-}
-
-function sendJson(id, obj) {
-  write(JSON.stringify(obj) + '\n')
+// ---- lazy engine -----------------------------------------------------------
+let enginePromise = null
+function engine() {
+  if (!enginePromise) enginePromise = import('../src/exec-engine.js')
+  return enginePromise
 }
 
 /**
@@ -58,6 +47,14 @@ function write(line) {
     try { fs.writeSync(1, line); return } catch {}
   }
   process.stdout.write(line)
+}
+
+function sendResult(id, text) {
+  write(RESULT_PREFIX + JSON.stringify(id) + RESULT_MID + JSON.stringify(text) + RESULT_TAIL)
+}
+
+function sendJson(id, obj) {
+  write(JSON.stringify(obj) + '\n')
 }
 
 async function handle(msg) {
@@ -85,24 +82,30 @@ async function handle(msg) {
   }
 
   if (method === 'tools/list') {
+    const e = await engine()
     sendJson(id, {
       jsonrpc: '2.0',
       id,
       result: {
-        tools: [{ name: TOOL_NAME, description: TOOL_DESCRIPTION, inputSchema: INPUT_SCHEMA }],
+        tools: [{
+          name: e.TOOL_NAME,
+          description: e.TOOL_DESCRIPTION,
+          inputSchema: { type: 'object', properties: e.TOOL_PARAMETERS, additionalProperties: true },
+        }],
       },
     })
     return
   }
 
   if (method === 'tools/call') {
+    const e = await engine()
     const name = params && params.name
-    if (name !== TOOL_NAME) {
+    if (name !== e.TOOL_NAME) {
       sendJson(id, { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${name}` } })
       return
     }
     try {
-      const res = await executeFast((params && params.arguments) || {})
+      const res = await e.executeFast((params && params.arguments) || {})
       sendResult(id, JSON.stringify(res))
     } catch (err) {
       sendResult(id, String((err && err.message) || err))
@@ -132,7 +135,9 @@ process.stdin.on('data', (chunk) => {
     handle(msg).catch(() => {})
   }
 })
-process.stdin.on('end', () => {
-  try { disposeExecEngine() } catch {}
+process.stdin.on('end', async () => {
+  try {
+    if (enginePromise) (await enginePromise).disposeExecEngine()
+  } catch {}
   process.exit(0)
 })

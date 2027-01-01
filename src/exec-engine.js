@@ -3213,6 +3213,8 @@ export async function executeFast(req = {}) {
         }
         // Try the synchronous path first: it skips the promise machinery for the
         // commands an agent issues thousands of times (echo, cat, grep, ...).
+        // File-heavy builtins (ls/du/find/grep) go through the async path, where
+        // fs/promises already parallelises the I/O on libuv's thread pool.
         const builtin = runBuiltinSync(c, bopts) ?? (await runBuiltin(c, bopts))
         if (builtin) {
           stats.builtinHits++
@@ -3531,3 +3533,4 @@ export function createToolDefinition() {
     },
   }
 }
+
