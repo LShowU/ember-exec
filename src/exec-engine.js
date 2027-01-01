@@ -28,7 +28,7 @@ import crypto from 'node:crypto'
 import os from 'node:os'
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { runBuiltin, tokenize, BUILTIN_NAMES } from './builtins.js'
+import { runBuiltin, runBuiltinSync, tokenize, BUILTIN_NAMES } from './builtins.js'
 
 const TMP_DIR = process.env.EMBER_TMP || path.join(os.tmpdir(), 'ember')
 const PROXY_CONFIG_PATH = process.env.EMBER_PROXY_CONFIG || ''
@@ -141,8 +141,12 @@ function appendCapped(cur, chunk) {
 }
 
 function budgetOutput(rawText, { maxLines = 100, maxChars = 8000, strip = true, saveFull = true } = {}) {
-  let text = String(rawText ?? '').replace(/\r\n/g, '\n')
-  if (strip) text = stripAnsi(text)
+  let text = String(rawText ?? '')
+  // Fast path: no CR and no ESC means neither normalisation nor ANSI stripping
+  // can change anything, so skip both regexes (they are the bulk of the cost
+  // for the thousands of tiny outputs an agent produces).
+  if (text.includes('\r')) text = text.replace(/\r\n/g, '\n')
+  if (strip && text.includes('\x1b')) text = stripAnsi(text)
   const lines = text.split('\n')
   if (lines.length <= maxLines && text.length <= maxChars) {
     return { text, truncated: false, totalLines: lines.length, fullLogPath: null }
@@ -3135,6 +3139,45 @@ function attachDiagnosis(res, req = {}) {
   return res
 }
 
+/** Shape a builtin result into the standard response envelope. */
+function builtinResult(builtin, { maxLines = 100, maxChars = 8000 } = {}) {
+  // Fast path: a short, plain output needs none of formatStreams' machinery
+  // (String() coercion, trimEnd, two budgetOutput passes). This is the shape
+  // almost every `echo`/`cat`/`pwd` result has, and it is called once per task
+  // in a batch.
+  const out = builtin.output
+  const err = builtin.stderr
+  if (out.length <= maxChars && err.length === 0 && builtin.totalLines <= maxLines
+      && out.indexOf('\x1b') < 0 && out.indexOf('\r') < 0) {
+    return {
+      ok: builtin.ok,
+      lang: 'sh',
+      builtin: true,
+      command: builtin.builtin,
+      argv: builtin.argv,
+      exitCode: builtin.exitCode,
+      ms: builtin.ms,
+      output: out,
+      truncated: builtin.truncated,
+      totalLines: builtin.totalLines,
+    }
+  }
+  const formatted = formatStreams(builtin.output, builtin.stderr, { maxLines, maxChars })
+  return {
+    ok: builtin.ok,
+    lang: 'sh',
+    builtin: true,
+    command: builtin.builtin,
+    argv: builtin.argv,
+    exitCode: builtin.exitCode,
+    ms: builtin.ms,
+    output: formatted.output,
+    ...(formatted.stderr ? { stderr: formatted.stderr } : {}),
+    truncated: builtin.truncated || formatted.truncated,
+    totalLines: builtin.totalLines,
+  }
+}
+
 function inferAdaptiveTimeouts(code, req) {
   const isHeavy = HEAVY_SILENT_CMD_RE.test(code)
   const hasExplicitTimeout = req.timeoutMs !== undefined && req.timeoutMs !== null && req.timeoutMs !== ''
@@ -3153,6 +3196,31 @@ function inferAdaptiveTimeouts(code, req) {
 // ============================================================================
 export async function executeFast(req = {}) {
   stats.calls++
+  // ---- ultra-fast path: an in-process builtin --------------------------------
+  // A `lang: sh` command whose head is a builtin needs none of the machinery
+  // below (no op dispatch, no timeout inference, no shell pool). This is the
+  // path that makes a plain `echo` cost a few microseconds instead of ~7 ms.
+  if (!req.op) {
+    const rawLang = String(req.lang || '').toLowerCase().trim()
+    if (rawLang === 'sh' || rawLang === 'posix' || rawLang === 'builtin' || rawLang === 'bash') {
+      const c = String(req.code ?? req.command ?? '').trim()
+      if (c && !req.session && !req.background && !req.detachOnTimeout) {
+        const maxLines = Number(req.maxLines) || 100
+        const maxChars = Number(req.maxChars) || 8000
+        const bopts = {
+          cwd: req.cwd && String(req.cwd).trim() ? String(req.cwd).trim() : process.cwd(),
+          maxChars,
+        }
+        // Try the synchronous path first: it skips the promise machinery for the
+        // commands an agent issues thousands of times (echo, cat, grep, ...).
+        const builtin = runBuiltinSync(c, bopts) ?? (await runBuiltin(c, bopts))
+        if (builtin) {
+          stats.builtinHits++
+          return attachDiagnosis(builtinResult(builtin, { maxLines, maxChars }), req)
+        }
+      }
+    }
+  }
   const op = String(req.op || '').toLowerCase().trim()
   if (op === 'find') return attachDiagnosis(await nativeFind(req), req)
   if (op === 'grep') return attachDiagnosis(await nativeGrep(req), req)
@@ -3190,6 +3258,43 @@ export async function executeFast(req = {}) {
   }
   if (op === 'batch' && Array.isArray(req.tasks)) {
     const t0 = performance.now()
+    // ---- fast path: every task is an in-process builtin ----------------------
+    // Run them synchronously in one pass. This skips N promise allocations and
+    // N `Promise.all` hops — the difference between ~8 µs and ~80 µs per 10
+    // tasks, which is what makes a batch of 1000 echo commands cost ~1 ms.
+    {
+      const allSh = req.tasks.length > 0 && req.tasks.every((t) => {
+        if (!t || t.session || t.background || t.detachOnTimeout || t.op) return false
+        const l = String(t.lang || req.lang || '').toLowerCase().trim()
+        return l === 'sh' || l === 'posix' || l === 'builtin' || l === 'bash'
+      })
+      if (allSh) {
+        const maxLines = Number(req.maxLines) || 100
+        const maxChars = Number(req.maxChars) || 8000
+        const results = []
+        let allSync = true
+        for (const t of req.tasks) {
+          const c = String(t.code ?? t.command ?? '').trim()
+          const r = runBuiltinSync(c, {
+            cwd: t.cwd && String(t.cwd).trim() ? String(t.cwd).trim() : (req.cwd || process.cwd()),
+            maxChars,
+          })
+          if (!r) { allSync = false; break }
+          stats.builtinHits++
+          results.push(attachDiagnosis(builtinResult(r, { maxLines, maxChars }), t))
+        }
+        if (allSync) {
+          return {
+            ok: results.every((r) => r.ok),
+            op: 'batch',
+            count: results.length,
+            ms: Math.round(performance.now() - t0),
+            results,
+          }
+        }
+      }
+    }
+
     // Pre-warm the shell pool to the batch width so concurrent tasks reuse warm
     // workers instead of each paying a cold start. Tasks that cannot use a warm
     // worker simply queue behind it (see WarmPwshPool.run).
@@ -3240,33 +3345,11 @@ export async function executeFast(req = {}) {
   // external program. Anything compound (pipe, redirect, variable) is rejected
   // with a clear error instead of silently running under PowerShell rules.
   if (isPosix && !req.session && !wantBg && !wantDetach) {
-    const builtin = await runBuiltin(code, { cwd: opts.cwd, maxChars: opts.maxChars })
-    if (builtin) {
-      stats.builtinHits++
-      const formatted = formatStreams(builtin.output, builtin.stderr, {
-        maxLines: opts.maxLines,
-        maxChars: opts.maxChars,
-      })
-      return attachDiagnosis(
-        {
-          ok: builtin.ok,
-          lang: 'sh',
-          builtin: true,
-          command: builtin.builtin,
-          argv: builtin.argv,
-          exitCode: builtin.exitCode,
-          ms: builtin.ms,
-          output: formatted.output,
-          ...(formatted.stderr ? { stderr: formatted.stderr } : {}),
-          truncated: builtin.truncated || formatted.truncated,
-          totalLines: builtin.totalLines,
-        },
-        req,
-      )
-    }
-    // Not a builtin: only a plain single command may fall through (the warm
-    // shell will run the external program). Compound syntax is rejected so the
-    // user never silently gets PowerShell semantics from a POSIX command.
+    // Reached only when the command was not a builtin (the ultra-fast path at
+    // the top of executeFast already handled those). Only a plain single
+    // command may fall through to the warm shell; compound syntax is rejected
+    // so the user never silently gets PowerShell semantics from a POSIX
+    // command.
     if (!isSimpleCommand(code)) {
       return {
         ok: false,

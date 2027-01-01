@@ -153,6 +153,25 @@ for (let i = 0; i < 200; i++) await runBuiltin('echo hi', { cwd: tmp })
 const per = (performance.now() - t0) / 200
 check('builtin echo is sub-millisecond', per < 1, per.toFixed(3) + ' ms/call')
 
+// ---- file cache invalidation -------------------------------------------
+const cachedFile = write('cached.txt', 'one\ntwo\n')
+let cr = await runBuiltin('wc -l cached.txt', { cwd: tmp })
+check('wc counts before edit', cr.ok && cr.output.trim().split(/\s+/)[0] === '2', JSON.stringify(cr.output))
+// rewrite with a different length so (mtime, size) changes
+fs.writeFileSync(cachedFile, 'one\ntwo\nthree\nfour\n')
+cr = await runBuiltin('wc -l cached.txt', { cwd: tmp })
+check('cache invalidates when the file changes', cr.ok && cr.output.trim().split(/\s+/)[0] === '4', JSON.stringify(cr.output))
+cr = await runBuiltin('cat cached.txt', { cwd: tmp })
+check('cat returns fresh content after edit', cr.ok && cr.output.includes('four'), JSON.stringify(cr.output))
+
+// ---- repeated read should be fast --------------------------------------
+const warmFile = write('warm.txt', Array.from({ length: 2000 }, (_, i) => `line ${i}`).join('\n') + '\n')
+await runBuiltin('wc -l warm.txt', { cwd: tmp })   // populate cache
+const t1 = performance.now()
+for (let i = 0; i < 200; i++) await runBuiltin('wc -l warm.txt', { cwd: tmp })
+const perRead = (performance.now() - t1) / 200
+check('cached wc -l on 2k lines is sub-millisecond', perRead < 1, perRead.toFixed(4) + ' ms/call')
+
 fs.rmSync(tmp, { recursive: true, force: true })
 
 const failed = results.filter((x) => !x.pass)

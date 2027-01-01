@@ -14,10 +14,15 @@
  * Semantics are POSIX (not PowerShell). Use it with `lang: "sh"`.
  */
 import fs from 'node:fs'
+import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 
 const META_CHARS = new Set(['|', '&', ';', '>', '<', '(', ')', '`', '$', '\n', '\r'])
+// Lookup table for the tokenizer's fast path: any of these characters in a
+// command means the simple "split on whitespace" interpretation is wrong.
+const SPECIAL_CODE = new Uint8Array(128)
+for (const ch of `"\\'|&;><()\`$\n\r`) SPECIAL_CODE[ch.charCodeAt(0)] = 1
 const DEFAULT_OUTPUT_LIMIT = 512 * 1024
 
 /** Characters that make a command unsafe to interpret outside a real shell. */
@@ -29,21 +34,42 @@ export const SHELL_METACHARACTERS = [...META_CHARS]
  * needs a real shell (metacharacter, unterminated quote).
  */
 export function tokenize(cmd) {
+  const src = typeof cmd === 'string' ? cmd : String(cmd ?? '')
+  // Fast path: no quotes, no escapes, no metacharacters — just split on
+  // whitespace. `echo job-1`, `cat a.txt`, `pwd` and friends all take it.
+  let simple = true
+  for (let i = 0; i < src.length; i++) {
+    const c = src.charCodeAt(i)
+    if (c < 128 && SPECIAL_CODE[c]) { simple = false; break }
+  }
+  if (simple) {
+    const out = []
+    let start = -1
+    for (let i = 0; i < src.length; i++) {
+      const c = src.charCodeAt(i)
+      if (c === 32 || c === 9) {
+        if (start >= 0) { out.push(src.slice(start, i)); start = -1 }
+      } else if (start < 0) start = i
+    }
+    if (start >= 0) out.push(src.slice(start))
+    return out.length ? out : null
+  }
+
   const out = []
   let cur = ''
   let quote = null
   let any = false
-  for (let i = 0; i < cmd.length; i++) {
-    const ch = cmd[i]
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]
     if (quote) {
       if (ch === quote) { quote = null; continue }
-      if (ch === '\\' && quote === '"' && i + 1 < cmd.length) { cur += cmd[++i]; any = true; continue }
+      if (ch === '\\' && quote === '"' && i + 1 < src.length) { cur += src[++i]; any = true; continue }
       cur += ch
       any = true
       continue
     }
     if (ch === "'" || ch === '"') { quote = ch; any = true; continue }
-    if (ch === '\\' && i + 1 < cmd.length) { cur += cmd[++i]; any = true; continue }
+    if (ch === '\\' && i + 1 < src.length) { cur += src[++i]; any = true; continue }
     if (META_CHARS.has(ch)) return null
     if (ch === ' ' || ch === '\t') {
       if (any) { out.push(cur); cur = ''; any = false }
@@ -114,6 +140,69 @@ class Out {
 
 const resolve = (p, cwd) => (path.isAbsolute(p) ? p : path.join(cwd, p))
 
+// ---- file content cache -----------------------------------------------------
+// fastsh-style workspace cache: repeated `cat`/`wc`/`grep`/`head`/`tail` on the
+// same file should not hit the disk again. Every hit is validated against
+// (mtimeMs, size), so a changed file is always re-read.
+const CACHE_LIMIT_BYTES = 64 * 1024 * 1024
+const fileCache = new Map() // absPath -> { mtimeMs, size, text }
+let cacheBytes = 0
+
+function cacheEvict() {
+  while (cacheBytes > CACHE_LIMIT_BYTES && fileCache.size > 1) {
+    const oldest = fileCache.keys().next().value
+    const entry = fileCache.get(oldest)
+    if (entry) cacheBytes -= entry.text.length
+    fileCache.delete(oldest)
+  }
+}
+
+/** Read a file as UTF-8, reusing a cached copy when (mtime, size) is unchanged. */
+function readTextCached(absPath) {
+  const stat = fs.statSync(absPath)
+  const hit = fileCache.get(absPath)
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) {
+    fileCache.delete(absPath)
+    fileCache.set(absPath, hit)
+    return hit.text
+  }
+  const text = fs.readFileSync(absPath, 'utf8')
+  if (hit) cacheBytes -= hit.text.length
+  fileCache.set(absPath, { mtimeMs: stat.mtimeMs, size: stat.size, text })
+  cacheBytes += text.length
+  cacheEvict()
+  return text
+}
+
+/** Count lines without allocating an array of every line. */
+function countLines(text) {
+  if (!text) return 0
+  let n = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) n++
+  }
+  if (text.charCodeAt(text.length - 1) !== 10) n++
+  return n
+}
+
+/**
+ * Strip trailing whitespace with a plain char scan.
+ *
+ * `String.replace(/\s+$/, '')` has to run a regex engine for every result —
+ * measurably slower than walking backwards when called once per task in a
+ * 1000-task batch.
+ */
+function trimEndFast(text) {
+  if (!text) return ''
+  let end = text.length
+  while (end > 0) {
+    const c = text.charCodeAt(end - 1)
+    if (c === 32 || c === 9 || c === 10 || c === 13) end--
+    else break
+  }
+  return end === text.length ? text : text.slice(0, end)
+}
+
 function fail(ctx, msg) {
   ctx.err.push(msg.endsWith('\n') ? msg : msg + '\n')
   return 1
@@ -122,7 +211,7 @@ function fail(ctx, msg) {
 function readFileOrFail(ctx, arg) {
   const p = resolve(arg, ctx.cwd)
   try {
-    return fs.readFileSync(p, 'utf8')
+    return readTextCached(p)
   } catch (err) {
     fail(ctx, `cat: ${arg}: ${err.code === 'ENOENT' ? 'No such file or directory' : err.message}`)
     return null
@@ -229,9 +318,9 @@ function cmdWc(argv, ctx) {
       text = readFileOrReadable(ctx, f)
       if (text === null) { code = 1; continue }
     }
-    const l = text.split('\n').length - (text.endsWith('\n') ? 1 : 0) || 0
-    const w = text.split(/\s+/).filter(Boolean).length
-    const c = Buffer.byteLength(text, 'utf8')
+    const l = want.l ? countLines(text) : 0
+    const w = want.w ? text.split(/\s+/).filter(Boolean).length : 0
+    const c = want.c ? Buffer.byteLength(text, 'utf8') : 0
     total = { l: total.l + l, w: total.w + w, c: total.c + c }
     const cols = []
     if (want.l) cols.push(String(l).padStart(7))
@@ -251,13 +340,13 @@ function cmdWc(argv, ctx) {
 
 function readFileOrReadable(ctx, arg) {
   const p = resolve(arg, ctx.cwd)
-  try { return fs.readFileSync(p, 'utf8') } catch (err) {
+  try { return readTextCached(p) } catch (err) {
     fail(ctx, `wc: ${arg}: ${err.code === 'ENOENT' ? 'No such file or directory' : err.message}`)
     return null
   }
 }
 
-function cmdLs(argv, ctx) {
+async function cmdLs(argv, ctx) {
   const flags = new Set()
   const paths = []
   for (const a of argv) {
@@ -274,7 +363,7 @@ function cmdLs(argv, ctx) {
   for (const t of targets) {
     const p = resolve(t, ctx.cwd)
     let st
-    try { st = fs.statSync(p) } catch (err) {
+    try { st = await fsp.stat(p) } catch (err) {
       fail(ctx, `ls: ${t}: ${err.code === 'ENOENT' ? 'No such file or directory' : err.message}`)
       code = 1
       continue
@@ -282,13 +371,13 @@ function cmdLs(argv, ctx) {
     if (st.isDirectory()) {
       if (targets.length > 1) ctx.out.push(`${t}:\n`)
       let entries = []
-      try { entries = fs.readdirSync(p) } catch (err) { fail(ctx, `ls: ${t}: ${err.message}`); code = 1; continue }
+      try { entries = await fsp.readdir(p) } catch (err) { fail(ctx, `ls: ${t}: ${err.message}`); code = 1; continue }
       entries.sort()
       if (!all) entries = entries.filter((e) => !e.startsWith('.'))
-      if (long) ctx.out.push(formatLong(p, entries) + '\n')
+      if (long) ctx.out.push((await formatLong(p, entries)) + '\n')
       else ctx.out.push(entries.join('\n') + (entries.length ? '\n' : ''))
     } else {
-      if (long) ctx.out.push(formatLong(path.dirname(p), [path.basename(p)]) + '\n')
+      if (long) ctx.out.push((await formatLong(path.dirname(p), [path.basename(p)])) + '\n')
       else ctx.out.push(t + '\n')
     }
   }
@@ -303,17 +392,17 @@ function modeString(st) {
   return type + rwx(m, 6) + rwx(m, 3) + rwx(m, 0)
 }
 
-function formatLong(dir, names) {
-  const rows = names.map((name) => {
+async function formatLong(dir, names) {
+  const rows = (await Promise.all(names.map(async (name) => {
     let st
-    try { st = fs.lstatSync(path.join(dir, name)) } catch { return null }
+    try { st = await fsp.lstat(path.join(dir, name)) } catch { return null }
     return {
       name,
       mode: modeString(st),
       size: st.isDirectory() ? 0 : st.size,
       mtime: new Date(st.mtime).toISOString().slice(0, 16).replace('T', ' '),
     }
-  }).filter(Boolean)
+  }))).filter(Boolean)
   if (!rows.length) return ''
   const w = Math.max(...rows.map((r) => String(r.size).length))
   return rows.map((r) => `${r.mode} ${String(r.size).padStart(w)} ${r.mtime} ${r.name}`).join('\n')
@@ -770,6 +859,14 @@ const COMMANDS = new Map(Object.entries({
 /** Names handled without touching a shell. */
 export const BUILTIN_NAMES = [...COMMANDS.keys()].sort()
 
+/** Cheap check: does `cmd` start with a builtin name? Returns that name or null. */
+export function builtinHead(cmd) {
+  const tokens = tokenize(String(cmd || '').trim())
+  if (!tokens || !tokens.length) return null
+  const head = tokens[0].toLowerCase()
+  return COMMANDS.has(head) ? head : null
+}
+
 /**
  * Execute `cmd` if it is a simple command whose head is a builtin.
  *
@@ -804,17 +901,68 @@ export async function runBuiltin(cmd, opts = {}) {
   }
   const stdout = ctx.out.text()
   const stderr = ctx.err.join('')
-  const lines = splitLines(stdout)
   const output = stdout.length > maxChars
     ? stdout.slice(0, maxChars)
-    : stdout.replace(/\s+$/, '')
+    : trimEndFast(stdout)
+  return {
+    ok: exitCode === 0,
+    exitCode,
+    output,
+    stderr: trimEndFast(stderr),
+    truncated: ctx.out.truncated || stdout.length > maxChars,
+    totalLines: countLines(stdout),
+    builtin: head,
+    argv,
+    ms: Math.round(performance.now() - t0),
+  }
+}
+
+/**
+ * Synchronous variant of {@link runBuiltin}.
+ *
+ * Returns `null` for anything that cannot be finished synchronously (an unknown
+ * command, a shell metacharacter, or a builtin that genuinely awaits — `ls` is
+ * the only one). The point is to let `executeFast` and `batch` skip the promise
+ * machinery entirely for the commands an agent runs thousands of times.
+ */
+export function runBuiltinSync(cmd, opts = {}) {
+  const { cwd = process.cwd(), maxChars = 8000, limit = DEFAULT_OUTPUT_LIMIT } = opts
+  const trimmed = String(cmd || '').trim()
+  if (!trimmed) return null
+  const tokens = tokenize(trimmed)
+  if (!tokens || !tokens.length) return null
+  const head = tokens[0].toLowerCase()
+  const fn = COMMANDS.get(head)
+  if (!fn) return null
+  if (fn.constructor && fn.constructor.name === 'AsyncFunction') return null
+
+  const argv = []
+  for (const a of tokens.slice(1)) {
+    for (const g of expandGlob(a, cwd)) argv.push(g)
+  }
+
+  const ctx = { cwd, out: new Out(limit), err: [] }
+  const t0 = performance.now()
+  let exitCode
+  try {
+    exitCode = fn(argv, ctx)
+  } catch (err) {
+    ctx.err.push(`builtin ${head}: ${err?.message || err}\n`)
+    exitCode = 1
+  }
+  if (exitCode && typeof exitCode.then === 'function') return null
+  const stdout = ctx.out.text()
+  const stderr = ctx.err.join('')
+  const output = stdout.length > maxChars
+    ? stdout.slice(0, maxChars)
+    : trimEndFast(stdout)
   return {
     ok: exitCode === 0,
     exitCode,
     output,
     stderr: stderr.replace(/\s+$/, ''),
     truncated: ctx.out.truncated || stdout.length > maxChars,
-    totalLines: lines.length,
+    totalLines: countLines(stdout),
     builtin: head,
     argv,
     ms: Math.round(performance.now() - t0),
