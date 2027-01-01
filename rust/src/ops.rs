@@ -255,11 +255,18 @@ pub fn native_grep(req: &Value) -> Value {
     let mut matches: Vec<Value> = Vec::new();
     let mut files_scanned = 0usize;
     let mut truncated = false;
+    // case-sensitive literal can use a plain substring scan instead of a regex.
+    let literal: Option<String> = if !is_regex && case_sensitive {
+        Some(pattern.clone())
+    } else {
+        None
+    };
 
     fn walk(
         cur: &Path,
         depth: usize,
         rx: &regex::Regex,
+        literal: Option<&str>,
         ext: &str,
         max_matches: usize,
         max_file_kb: f64,
@@ -291,6 +298,7 @@ pub fn native_grep(req: &Value) -> Value {
                     &p,
                     depth + 1,
                     rx,
+                    literal,
                     ext,
                     max_matches,
                     max_file_kb,
@@ -314,29 +322,90 @@ pub fn native_grep(req: &Value) -> Value {
                 if size == 0 || size as f64 > max_file_kb * 1024.0 {
                     continue;
                 }
-                let Ok(buf) = fs::read(&p) else { continue };
-                let sniff = buf.len().min(512);
-                if buf[..sniff].contains(&0u8) {
-                    continue;
+                // Stream the file line by line. Reading the whole 9.5MB first
+                // dominated the cost when the matches are near the top.
+                let mut f = match fs::File::open(&p) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                {
+                    use std::io::Read;
+                    let mut sniff = [0u8; 512];
+                    let n = f.read(&mut sniff).unwrap_or(0);
+                    if sniff[..n].contains(&0u8) {
+                        continue;
+                    }
+                }
+                {
+                    use std::io::Seek;
+                    let _ = f.seek(std::io::SeekFrom::Start(0));
                 }
                 *files_scanned += 1;
-                let text = String::from_utf8_lossy(&buf);
-                if !rx.is_match(&text) {
-                    continue;
-                }
-                for (i, line) in text.split('\n').enumerate() {
-                    if rx.is_match(line) {
-                        let trimmed = line.trim();
-                        let t: String = trimmed.chars().take(200).collect();
-                        matches.push(json!({
-                            "file": p.to_string_lossy(),
-                            "line": i + 1,
-                            "text": t,
-                        }));
-                        if matches.len() >= max_matches {
-                            *truncated = true;
-                            return;
+                // Chunked scan: read 256KB at a time, run one regex pass per chunk,
+                // and stop as soon as max_matches is reached. Reading the whole
+                // 9.5MB first made a hit on line 1 cost the same as line 200000.
+                {
+                    use std::io::Read;
+                    let mut reader = std::io::BufReader::with_capacity(256 * 1024, f);
+                    let mut pending: Vec<u8> = Vec::new();
+                    let mut read_buf = vec![0u8; 256 * 1024];
+                    let mut nl_base: usize = 0;
+                    let mut stop = false;
+                    loop {
+                        let n = reader.read(&mut read_buf).unwrap_or(0);
+                        let eof = n == 0;
+                        if n > 0 {
+                            pending.extend_from_slice(&read_buf[..n]);
                         }
+                        // Only scan up to the last newline so a chunk never ends
+                        // mid-line; the remainder is carried to the next round.
+                        let split = memchr::memrchr(b'\n', &pending)
+                            .map(|i| i + 1)
+                            .unwrap_or(0);
+                        let take = if eof { pending.len() } else { split };
+                        if take > 0 {
+                            let text = String::from_utf8_lossy(&pending[..take]);
+                            let bytes = text.as_bytes();
+                            let mut search_from = 0usize;
+                            let mut nl = 0usize;
+                            for m in rx.find_iter(&text) {
+                                let pos = m.start();
+                                if pos < search_from {
+                                    continue;
+                                }
+                                nl += memchr::memchr_iter(b'\n', &bytes[search_from..pos]).count();
+                                let line_start = memchr::memrchr(b'\n', &bytes[..pos])
+                                    .map(|i| i + 1)
+                                    .unwrap_or(0);
+                                let line_end = memchr::memchr(b'\n', &bytes[pos..])
+                                    .map(|i| pos + i)
+                                    .unwrap_or(bytes.len());
+                                // One match per line: a line can contain several
+                                // occurrences ("ember-exec" + "Ember"), and the
+                                // reference implementation reports the line once.
+                                search_from = line_end;
+                                let line = text[line_start..line_end].trim_end_matches('\r');
+                                let t: String = line.trim().chars().take(200).collect();
+                                matches.push(json!({
+                                    "file": p.to_string_lossy(),
+                                    "line": nl_base + nl + 1,
+                                    "text": t,
+                                }));
+                                if matches.len() >= max_matches {
+                                    *truncated = true;
+                                    stop = true;
+                                    break;
+                                }
+                            }
+                            nl_base += memchr::memchr_iter(b'\n', &pending[..take]).count();
+                            pending.drain(..take);
+                        }
+                        if stop || eof {
+                            break;
+                        }
+                    }
+                    if stop {
+                        return;
                     }
                 }
             }
@@ -347,6 +416,7 @@ pub fn native_grep(req: &Value) -> Value {
         Path::new(&dir),
         0,
         &rx,
+        literal.as_deref(),
         &ext,
         max_matches,
         max_file_kb,
