@@ -3525,6 +3525,19 @@ export function createToolDefinition() {
 }
 
 /**
+ * Print a path relative to the op's `dir` when it lives inside it — the caller
+ * already knows the directory it asked for.
+ */
+function shortPath(dir, file) {
+  if (typeof file !== 'string') return ''
+  if (dir && typeof dir === 'string' && file.startsWith(dir)) {
+    const rest = file.slice(dir.length).replace(/^[\\/]+/, '')
+    if (rest) return rest
+  }
+  return file
+}
+
+/**
  * Render a result as the least text that still tells the agent everything.
  *
  * A JSON envelope costs ~30 tokens of field names even when the payload is one
@@ -3542,9 +3555,21 @@ export function compactText(v) {
     if (Array.isArray(v.entries)) {
       s = v.entries.map((e) => (e.type === 'dir' ? `${e.name}/` : e.name)).join('\n') + '\n'
     } else if (Array.isArray(v.files)) {
-      s = v.files.map((f) => `${f.path}`).join('\n') + '\n'
+      const dir = typeof v.dir === 'string' ? v.dir : ''
+      s = v.files.map((f) => shortPath(dir, f.path)).join('\n') + '\n'
     } else if (Array.isArray(v.matches)) {
-      s = v.matches.map((m) => `${m.file}:${m.line}: ${m.text}`).join('\n') + '\n'
+      // Group by file: print the path once instead of once per match.
+      const dir = typeof v.dir === 'string' ? v.dir : ''
+      let last = ''
+      const parts = []
+      for (const m of v.matches) {
+        if (m.file !== last) {
+          parts.push(shortPath(dir, m.file))
+          last = m.file
+        }
+        parts.push(`${m.line}: ${m.text}`)
+      }
+      s = parts.join('\n') + '\n'
     } else if (Array.isArray(v.processes)) {
       s = v.processes.map((p) => `${p.pid} ${p.name} ${Math.round(p.memMB || 0)}MB`).join('\n') + '\n'
     } else if (Array.isArray(v.results)) {
@@ -3623,6 +3648,7 @@ export function compactText(v) {
 
   if (v.diagnosis && v.diagnosis.hint) pushTag(`[hint] ${v.diagnosis.hint}`)
 
-  return s || '(no output)'
+  // Empty result + isError:false already means "ran fine, produced nothing".
+  return s
 }
 

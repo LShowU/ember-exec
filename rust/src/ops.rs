@@ -255,9 +255,14 @@ pub fn native_grep(req: &Value) -> Value {
     let mut matches: Vec<Value> = Vec::new();
     let mut files_scanned = 0usize;
     let mut truncated = false;
-    // case-sensitive literal can use a plain substring scan instead of a regex.
-    let literal: Option<String> = if !is_regex && case_sensitive {
-        Some(pattern.clone())
+    // Literal patterns take a substring-scan fast path instead of the regex
+    // engine: (needle bytes, case_insensitive).
+    let lit: Option<(Vec<u8>, bool)> = if !is_regex && pattern.is_ascii() {
+        if case_sensitive {
+            Some((pattern.as_bytes().to_vec(), false))
+        } else {
+            Some((pattern.to_ascii_lowercase().into_bytes(), true))
+        }
     } else {
         None
     };
@@ -266,7 +271,7 @@ pub fn native_grep(req: &Value) -> Value {
         cur: &Path,
         depth: usize,
         rx: &regex::Regex,
-        literal: Option<&str>,
+        lit: Option<&(Vec<u8>, bool)>,
         ext: &str,
         max_matches: usize,
         max_file_kb: f64,
@@ -298,7 +303,7 @@ pub fn native_grep(req: &Value) -> Value {
                     &p,
                     depth + 1,
                     rx,
-                    literal,
+                    lit,
                     ext,
                     max_matches,
                     max_file_kb,
@@ -368,8 +373,26 @@ pub fn native_grep(req: &Value) -> Value {
                             let bytes = text.as_bytes();
                             let mut search_from = 0usize;
                             let mut nl = 0usize;
-                            for m in rx.find_iter(&text) {
-                                let pos = m.start();
+                            // Literal patterns get a substring scan: memmem over
+                            // the bytes (lowercased for case-insensitive) is a lot
+                            // cheaper than the regex engine. Non-ASCII falls back to
+                            // the regex so Unicode case folding stays identical.
+                            let positions: Vec<usize> = match lit {
+                                Some((needle, ci)) if *ci => {
+                                    if text.is_ascii() {
+                                        let hay = text.to_ascii_lowercase();
+                                        memchr::memmem::find_iter(hay.as_bytes(), needle.as_slice())
+                                            .collect()
+                                    } else {
+                                        rx.find_iter(&text).map(|m| m.start()).collect()
+                                    }
+                                }
+                                Some((needle, _)) => {
+                                    memchr::memmem::find_iter(bytes, needle.as_slice()).collect()
+                                }
+                                None => rx.find_iter(&text).map(|m| m.start()).collect(),
+                            };
+                            for pos in positions {
                                 if pos < search_from {
                                     continue;
                                 }
@@ -416,7 +439,7 @@ pub fn native_grep(req: &Value) -> Value {
         Path::new(&dir),
         0,
         &rx,
-        literal.as_deref(),
+        lit.as_ref(),
         &ext,
         max_matches,
         max_file_kb,

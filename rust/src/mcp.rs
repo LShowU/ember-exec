@@ -51,6 +51,21 @@ fn tool_schema() -> Value {
     })
 }
 
+/// Print a path relative to the op's `dir` when it lives inside it. The caller
+/// already knows the directory it asked for, so repeating the full absolute
+/// prefix on every hit is pure token waste.
+fn short_path<'a>(dir: &str, file: &'a str) -> &'a str {
+    if !dir.is_empty() {
+        if let Some(rest) = file.strip_prefix(dir) {
+            let trimmed = rest.trim_start_matches(['\\', '/']);
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    file
+}
+
 /// Render a result as the least text that still tells the agent everything.
 fn compact_text(v: &Value) -> String {
     // Hard error with no payload.
@@ -78,18 +93,28 @@ fn compact_text(v: &Value) -> String {
                 s.push('\n');
             }
         } else if let Some(files) = v.get("files").and_then(|x| x.as_array()) {
+            let dir = v.get("dir").and_then(|x| x.as_str()).unwrap_or("");
             for f in files {
                 if let Some(p) = f.get("path").and_then(|x| x.as_str()) {
-                    s.push_str(p);
+                    s.push_str(short_path(dir, p));
                     s.push('\n');
                 }
             }
         } else if let Some(matches) = v.get("matches").and_then(|x| x.as_array()) {
+            // Group by file: the path is printed once, not once per match. Ten
+            // matches in one file used to repeat a ~50-char path ten times.
+            let dir = v.get("dir").and_then(|x| x.as_str()).unwrap_or("");
+            let mut last_file = "";
             for m in matches {
                 let file = m.get("file").and_then(|x| x.as_str()).unwrap_or("");
+                if file != last_file {
+                    s.push_str(short_path(dir, file));
+                    s.push('\n');
+                    last_file = file;
+                }
                 let line = m.get("line").and_then(|x| x.as_u64()).unwrap_or(0);
                 let text = m.get("text").and_then(|x| x.as_str()).unwrap_or("");
-                s.push_str(&format!("{}:{}: {}\n", file, line, text));
+                s.push_str(&format!("{}: {}\n", line, text));
             }
         } else if let Some(procs) = v.get("processes").and_then(|x| x.as_array()) {
             for p in procs {
@@ -252,8 +277,9 @@ fn compact_text(v: &Value) -> String {
     }
 
     if s.is_empty() {
-        // Nothing to say: keep it explicit but cheap.
-        return "(no output)".to_string();
+        // Nothing to say — an empty result plus isError:false already means
+        // "ran fine, produced nothing". "(no output)" was 3 tokens of noise.
+        return String::new();
     }
     s
 }
