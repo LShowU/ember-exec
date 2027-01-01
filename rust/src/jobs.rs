@@ -145,11 +145,51 @@ impl BgJobManager {
                 }
             }
         }
+        // waitMs: hold the call open until the job finishes or the budget runs out.
+        let wait_ms = req
+            .get("waitMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(15_000);
+        if wait_ms > 0 && !job.finished {
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Some(child) = job.child.as_mut() {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            job.finished = true;
+                            job.exit_code = status.code();
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            job.finished = true;
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
         let content = fs::read_to_string(&job.log_path).unwrap_or_default();
         let tail_n = req.get("tail").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
         let lines: Vec<&str> = content.lines().collect();
         let start = lines.len().saturating_sub(tail_n);
         let out = lines[start..].join("\n");
+        // Incremental reads: `stdoutOffset` skips what the caller already saw.
+        let offset = req
+            .get("stdoutOffset")
+            .or_else(|| req.get("offset"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let out = if offset > 0 && offset < out.len() {
+            out[offset..].to_string()
+        } else {
+            out
+        };
         json!({
             "ok": true,
             "op": "poll",

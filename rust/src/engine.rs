@@ -162,21 +162,69 @@ fn execute_fast_sync_inner(req: &Value) -> Value {
     json!({"ok": false, "error": "execute_fast_sync only handles builtins and sync ops"})
 }
 
+/// detachOnTimeout: a timed-out command is promoted to a background job so the
+/// work is not lost (the Node engine keeps the same live process; here the
+/// command is re-launched as a detached job and its id is returned).
+async fn maybe_detach(
+    engine: &Engine,
+    r: &Value,
+    lang: &str,
+    code: &str,
+    cwd: &str,
+    timeout_ms: u64,
+    req: &Value,
+) -> Option<Value> {
+    let detach = req
+        .get("detachOnTimeout")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !detach {
+        return None;
+    }
+    if !r.get("timedOut").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    let mut jobs = engine.jobs.lock().await;
+    let bg = jobs.run(lang, code, cwd, timeout_ms, true).await;
+    let id = bg
+        .get("jobId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if id.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "ok": true,
+        "lang": lang,
+        "detached": true,
+        "jobId": id,
+        "pid": bg.get("pid").cloned().unwrap_or(Value::Null),
+        "logPath": bg.get("logPath").cloned().unwrap_or(Value::Null),
+        "output": r.get("output").cloned().unwrap_or(Value::String(String::new())),
+        "timedOut": true,
+    }))
+}
+
 pub async fn execute_fast(engine: &Engine, req: &Value) -> Value {
     compact(execute_fast_inner(engine, req).await)
 }
 
 async fn execute_fast_inner(engine: &Engine, req: &Value) -> Value {
     let op = str_arg(req, "op").to_lowercase();
+    if op == "http" {
+        // Must be awaited: blocking on a runtime from inside a runtime panics.
+        return crate::ops::native_http(req).await;
+    }
     if op == "find" || op == "grep" || op == "ls" || op == "tail" || op == "json" || op == "env"
-        || op == "diff" || op == "ports" || op == "proc" || op == "http"
+        || op == "diff" || op == "ports" || op == "proc"
     {
         if let Some(r) = ops::dispatch_op(&op, req) {
             return r;
         }
     }
     if op == "batch" {
-        return ops::dispatch_batch(req);
+        return ops::dispatch_batch(req).await;
     }
     if op == "poll" {
         return engine.jobs.lock().await.poll(req).await;
@@ -265,6 +313,12 @@ async fn execute_fast_inner(engine: &Engine, req: &Value) -> Value {
     }
 
     // ---- python ------------------------------------------------------------
+    // ---- node / cmd (one-shot, no warm pool) -------------------------------
+    if lang == "node" || lang == "cmd" {
+        let r = crate::oneshot::run(&lang, &code, &cwd, timeout_ms, max_lines, max_chars).await;
+        return crate::diagnose::attach(r, req);
+    }
+
     if is_python {
         let (bin, _src, _key) = pathutil::resolve_python_bin(&cwd, &str_arg(req, "pythonBin"));
         let opts = PyRunOpts {
@@ -283,6 +337,10 @@ async fn execute_fast_inner(engine: &Engine, req: &Value) -> Value {
         }
         let mut pool = engine.python_pool.lock().await;
         let r = pool.run(&bin, &code, opts).await;
+        drop(pool);
+        if let Some(d) = maybe_detach(engine, &r, "python", &code, &cwd, timeout_ms, req).await {
+            return d;
+        }
         return crate::diagnose::attach(r, req);
     }
 
@@ -305,6 +363,10 @@ async fn execute_fast_inner(engine: &Engine, req: &Value) -> Value {
         }
         let mut pool = engine.pwsh_pool.lock().await;
         let r = pool.run(&bin, &code, opts).await;
+        drop(pool);
+        if let Some(d) = maybe_detach(engine, &r, "pwsh", &code, &cwd, timeout_ms, req).await {
+            return d;
+        }
         return crate::diagnose::attach(r, req);
     }
 

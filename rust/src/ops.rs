@@ -816,7 +816,7 @@ pub fn native_proc(req: &Value) -> Value {
     })
 }
 
-pub fn native_http(req: &Value) -> Value {
+pub async fn native_http(req: &Value) -> Value {
     let t0 = Instant::now();
     let url = s_arg(req, "url");
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -832,53 +832,104 @@ pub fn native_http(req: &Value) -> Value {
     let save_to = s_arg(req, "saveTo");
 
     let url_for_err = url.clone();
-    let rt = tokio::runtime::Handle::current();
-    let res = rt.block_on(async move {
-        let client = match reqwest::Client::builder()
-            .timeout(Duration::from_millis(timeout_ms))
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => return Err(e.to_string()),
-        };
+    let proxy_mode = s_arg(req, "proxy");
+    let local_proxy = match discover_local_proxy_url() {
+        Value::String(s) => Some(s),
+        _ => None,
+    };
+    let res = async move {
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-        let mut rb = client.request(m, &url);
-        if let Some(Value::Object(h)) = req.get("headers") {
-            for (k, v) in h {
-                if let Some(s) = v.as_str() {
-                    rb = rb.header(k.as_str(), s);
+
+        // try(proxy_url) -> Option<(status, final_url, content_type, bytes)>
+        let attempt = |proxy_url: Option<String>| {
+            let url = url.clone();
+            let headers = req.get("headers").cloned();
+            let body = body.clone();
+            let m = m.clone();
+            async move {
+                let mut builder = reqwest::Client::builder().timeout(Duration::from_millis(timeout_ms));
+                match &proxy_url {
+                    Some(p) => {
+                        if let Ok(px) = reqwest::Proxy::all(p) {
+                            builder = builder.proxy(px);
+                        }
+                    }
+                    None => {
+                        builder = builder.no_proxy();
+                    }
+                }
+                let client = match builder.build() {
+                    Ok(c) => c,
+                    Err(e) => return Err(e.to_string()),
+                };
+                let mut rb = client.request(m, &url);
+                if let Some(Value::Object(h)) = headers {
+                    for (k, v) in h {
+                        if let Some(s) = v.as_str() {
+                            rb = rb.header(k.as_str(), s);
+                        }
+                    }
+                }
+                if let Some(b) = body {
+                    if !b.is_null() {
+                        let text = if let Some(s) = b.as_str() {
+                            s.to_string()
+                        } else {
+                            b.to_string()
+                        };
+                        rb = rb.body(text);
+                    }
+                }
+                match rb.send().await {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let final_url = resp.url().to_string();
+                        let ct = resp
+                            .headers()
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let bytes = resp.bytes().await.unwrap_or_default();
+                        Ok((status, final_url, ct, bytes, proxy_url))
+                    }
+                    Err(e) => Err(e.to_string()),
                 }
             }
-        }
-        if let Some(b) = body {
-            if !b.is_null() {
-                let text = if let Some(s) = b.as_str() {
-                    s.to_string()
-                } else {
-                    b.to_string()
-                };
-                rb = rb.body(text);
+        };
+
+        let mode = proxy_mode.to_lowercase();
+        let first_proxy = match mode.as_str() {
+            "direct" => None,
+            "proxy" => local_proxy.clone(),
+            "" | "auto" => None,
+            other => Some(other.to_string()),
+        };
+
+        match attempt(first_proxy.clone()).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                // "auto" (and the default) retries through the local proxy when
+                // the direct attempt fails — mirrors the Node engine.
+                if (mode.is_empty() || mode == "auto") && local_proxy.is_some() {
+                    if let Some(lp) = local_proxy.clone() {
+                        if Some(&lp) != first_proxy.as_ref() {
+                            return attempt(Some(lp)).await;
+                        }
+                    }
+                }
+                Err(e)
             }
         }
-        match rb.send().await {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                let final_url = resp.url().to_string();
-                let ct = resp
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let bytes = resp.bytes().await.unwrap_or_default();
-                Ok((status, final_url, ct, bytes))
-            }
-            Err(e) => Err(e.to_string()),
-        }
-    });
+    }
+    .await;
 
     match res {
-        Ok((status, final_url, ct, bytes)) => {
+        Ok((status, final_url, ct, bytes, used_proxy)) => {
+            let via = used_proxy
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null);
             if !save_to.is_empty() {
                 if let Some(parent) = Path::new(&save_to).parent() {
                     let _ = fs::create_dir_all(parent);
@@ -899,7 +950,7 @@ pub fn native_http(req: &Value) -> Value {
                     "bytes": bytes.len(),
                     "sha256": digest,
                     "saveTo": save_to,
-                    "viaProxy": Value::Null,
+                "viaProxy": via.clone(),
                     "ms": t0.elapsed().as_millis() as u64,
                 });
             }
@@ -1086,6 +1137,96 @@ pub fn native_env(req: &Value) -> Value {
     })
 }
 
+/// `git diff` mode of op=diff (no fileA/fileB given).
+fn native_diff_git(req: &Value, dir: &str, t0: Instant) -> Value {
+    let staged = b_arg(req, "staged", false);
+    let git_ref = s_arg(req, "ref");
+    let single = s_arg(req, "file");
+    let want_stat = b_arg(req, "stat", true);
+
+    let mut args: Vec<String> = vec!["diff".to_string()];
+    if staged {
+        args.push("--cached".to_string());
+    }
+    if want_stat && single.is_empty() {
+        args.push("--stat".to_string());
+    }
+    if let Some(c) = req.get("contextLines").and_then(|v| v.as_u64()) {
+        args.push(format!("-U{}", c));
+    }
+    if !git_ref.is_empty() {
+        args.push(git_ref.clone());
+    }
+    if !single.is_empty() {
+        args.push(single.clone());
+    }
+
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(&args).current_dir(dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => {
+            return json!({
+                "ok": false, "op": "diff", "mode": "git", "dir": dir,
+                "error": format!("git failed: {}", e),
+            });
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let exit_code = out.status.code().unwrap_or(1);
+
+    // Parse the "--stat" summary: "2 files changed, 7 insertions(+), 1 deletion(-)"
+    let mut files_changed = 0u64;
+    let mut insertions = 0u64;
+    let mut deletions = 0u64;
+    for line in stdout.lines().rev().take(3) {
+        if line.contains("changed") || line.contains("insertion") || line.contains("deletion") {
+            for part in line.split(',') {
+                let num: u64 = part
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if part.contains("file") {
+                    files_changed = num;
+                } else if part.contains("insertion") {
+                    insertions = num;
+                } else if part.contains("deletion") {
+                    deletions = num;
+                }
+            }
+        }
+    }
+
+    let mut v = json!({
+        "ok": exit_code == 0,
+        "op": "diff",
+        "mode": "git",
+        "dir": dir,
+        "stat": want_stat,
+        "staged": staged,
+        "ref": if git_ref.is_empty() { Value::Null } else { Value::String(git_ref) },
+        "exitCode": exit_code,
+        "filesChanged": files_changed,
+        "insertions": insertions,
+        "deletions": deletions,
+        "ms": t0.elapsed().as_millis() as u64,
+        "output": stdout.trim_end().to_string(),
+        "truncated": false,
+    });
+    if !stderr.trim().is_empty() {
+        v["stderr"] = Value::String(stderr.trim_end().to_string());
+    }
+    v
+}
+
 pub fn native_diff(req: &Value) -> Value {
     let t0 = Instant::now();
     let a = {
@@ -1097,7 +1238,8 @@ pub fn native_diff(req: &Value) -> Value {
         if x.is_empty() { s_arg(req, "b") } else { x }
     };
     if a.is_empty() || b.is_empty() {
-        return json!({"ok": false, "op": "diff", "mode": "files", "error": "Both fileA and fileB are required for file diff"});
+        // No file pair — fall back to `git diff` in `dir`, like the Node op.
+        return native_diff_git(req, &cwd_default(req), t0);
     }
     let ta = match fs::read_to_string(&a) {
         Ok(t) => t,
@@ -1156,7 +1298,6 @@ pub fn dispatch_op(op: &str, req: &Value) -> Option<Value> {
         "ls" => Some(native_ls(req)),
         "tail" => Some(native_tail(req)),
         "proc" => Some(native_proc(req)),
-        "http" => Some(native_http(req)),
         "ports" => Some(native_ports(req)),
         "json" => Some(native_json(req)),
         "env" => Some(native_env(req)),
@@ -1165,7 +1306,7 @@ pub fn dispatch_op(op: &str, req: &Value) -> Option<Value> {
     }
 }
 
-pub fn dispatch_batch(req: &Value) -> Value {
+pub async fn dispatch_batch(req: &Value) -> Value {
     let t0 = Instant::now();
     let tasks = req
         .get("tasks")
@@ -1175,7 +1316,9 @@ pub fn dispatch_batch(req: &Value) -> Value {
     let mut results = Vec::new();
     for t in tasks {
         let op = t.get("op").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
-        let r = if !op.is_empty() {
+        let r = if op == "http" {
+            native_http(&t).await
+        } else if !op.is_empty() {
             dispatch_op(&op, &t).unwrap_or_else(|| json!({"ok": false, "error": format!("unknown op: {}", op)}))
         } else {
             crate::engine::execute_fast_sync(&t)

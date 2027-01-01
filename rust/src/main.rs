@@ -7,6 +7,7 @@ mod diagnose;
 mod engine;
 mod jobs;
 mod mcp;
+mod oneshot;
 mod ops;
 mod output;
 mod pathutil;
