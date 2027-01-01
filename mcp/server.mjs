@@ -53,63 +53,6 @@ function sendResult(id, text) {
   write(RESULT_PREFIX + JSON.stringify(id) + RESULT_MID + JSON.stringify(text) + RESULT_TAIL)
 }
 
-/**
- * Render a result as the least text that still tells the agent everything.
- *
- * A JSON envelope costs ~30 tokens of field names even when the payload is one
- * word. We return the output verbatim and append a short `[tag]` line only when
- * something notable happened (non-zero exit, stderr, truncation, timeout).
- * "No tag" means clean success, which is the common case.
- */
-function compactText(v) {
-  if (!v || typeof v !== 'object') return String(v)
-  if (v.error) return `[error] ${v.error}`
-
-  let s = typeof v.output === 'string' ? v.output : ''
-
-  if (!s) {
-    const arr = (key, fn) => Array.isArray(v[key]) ? v[key].map(fn).join('') : ''
-    if (Array.isArray(v.entries)) {
-      s = v.entries.map((e) => (e.type === 'dir' ? `${e.name}/` : e.name)).join('\n') + '\n'
-    } else if (Array.isArray(v.files)) {
-      s = v.files.map((f) => `${f.path}`).join('\n') + '\n'
-    } else if (Array.isArray(v.matches)) {
-      s = v.matches.map((m) => `${m.file}:${m.line}: ${m.text}`).join('\n') + '\n'
-    } else if (Array.isArray(v.processes)) {
-      s = v.processes.map((p) => `${p.pid} ${p.name} ${Math.round(p.memMB || 0)}MB`).join('\n') + '\n'
-    } else if (Array.isArray(v.results)) {
-      s = v.results.map((r) => `${r.port} ${r.open ? 'open' : 'closed'}`).join('\n') + '\n'
-    } else if ('value' in v && v.value !== undefined) {
-      s = typeof v.value === 'string' ? v.value : JSON.stringify(v.value)
-    } else if (typeof v.text === 'string') {
-      s = v.text
-    }
-  }
-
-  const pushTag = (tag) => {
-    if (s && !s.endsWith('\n')) s += '\n'
-    s += tag + '\n'
-  }
-
-  if (v.stderr) pushTag(`[stderr] ${String(v.stderr).trimEnd()}`)
-
-  if (v.timedOut) {
-    pushTag(`[timeout] ${v.timeoutReason || 'timeout'}`)
-  } else if (v.exitCode) {
-    pushTag(`[exit ${v.exitCode}]`)
-  }
-
-  if (v.truncated && !s.includes('lines omitted')) {
-    const total = v.totalLines ?? v.total ?? 0
-    const shown = v.count ?? 0
-    if (v.fullLogPath) pushTag(`[+${total} lines -> ${v.fullLogPath}]`)
-    else if (total && shown) pushTag(`[showing ${shown} of ${total}]`)
-  }
-
-  if (v.diagnosis && v.diagnosis.hint) pushTag(`[hint] ${v.diagnosis.hint}`)
-
-  return s || '(no output)'
-}
 
 function sendJson(id, obj) {
   write(JSON.stringify(obj) + '\n')
@@ -165,7 +108,7 @@ async function handle(msg) {
     try {
       const args = (params && params.arguments) || {}
       const res = await e.executeFast(args)
-      sendResult(id, args.verbose ? JSON.stringify(res) : compactText(res))
+      sendResult(id, args.verbose ? JSON.stringify(res) : e.compactText(res))
     } catch (err) {
       sendResult(id, String((err && err.message) || err))
     }

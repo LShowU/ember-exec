@@ -99,10 +99,25 @@ fn compact_text(v: &Value) -> String {
                 s.push_str(&format!("{} {} {:.0}MB\n", pid, name, mem));
             }
         } else if let Some(results) = v.get("results").and_then(|x| x.as_array()) {
+            // `results` is shared: op=ports puts {port, open} here, op=batch puts
+            // one full result object per task. Distinguish by the port key.
+            let is_ports = results
+                .first()
+                .map(|r| r.get("port").is_some())
+                .unwrap_or(false);
             for r in results {
-                let port = r.get("port").and_then(|x| x.as_u64()).unwrap_or(0);
-                let open = r.get("open").and_then(|x| x.as_bool()).unwrap_or(false);
-                s.push_str(&format!("{} {}\n", port, if open { "open" } else { "closed" }));
+                if is_ports {
+                    let port = r.get("port").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let open = r.get("open").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.push_str(&format!("{} {}\n", port, if open { "open" } else { "closed" }));
+                } else {
+                    // batch: render each sub-result as its own compact text
+                    let sub = compact_text(r);
+                    s.push_str(&sub);
+                    if !sub.ends_with('\n') {
+                        s.push('\n');
+                    }
+                }
             }
         } else if let Some(val) = v.get("value") {
             // op=json: the queried leaf, rendered compactly.
@@ -113,6 +128,63 @@ fn compact_text(v: &Value) -> String {
         } else if let Some(text) = v.get("text").and_then(|x| x.as_str()) {
             // op=diff
             s.push_str(text);
+        } else if let Some(b) = v.get("binaries").and_then(|x| x.as_object()) {
+            // op=env — print the essentials, not the whole blob.
+            for key in ["pwsh", "node", "python", "git", "uv", "npm", "pnpm"] {
+                let Some(vv) = b.get(key) else { continue };
+                let shown = match vv {
+                    Value::String(x) => x.clone(),
+                    Value::Null => continue,
+                    obj => {
+                        if let Some(p) = obj.get("path").and_then(|x| x.as_str()) {
+                            let ver = obj
+                                .get("version")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty());
+                            match ver {
+                                Some(ver) => format!("{} ({})", p, ver),
+                                None => p.to_string(),
+                            }
+                        } else if let Some(a) = obj.get("active").and_then(|x| x.as_str()) {
+                            a.to_string()
+                        } else {
+                            continue;
+                        }
+                    }
+                };
+                s.push_str(&format!("{}: {}\n", key, shown));
+            }
+            if let Some(cwd) = v.get("cwd").and_then(|x| x.as_str()) {
+                s.push_str(&format!("cwd: {}\n", cwd));
+            }
+        } else if let Some(id) = v.get("jobId").and_then(|x| x.as_str()) {
+            // background job — the id is the whole point of the call.
+            s.push_str(&format!("jobId: {}\n", id));
+            if let Some(pid) = v.get("pid").and_then(|x| x.as_u64()) {
+                s.push_str(&format!("pid: {}\n", pid));
+            }
+            if let Some(lp) = v.get("logPath").and_then(|x| x.as_str()) {
+                s.push_str(&format!("log: {}\n", lp));
+            }
+        } else if let Some(arr) = v.get("sessions").and_then(|x| x.as_array()) {
+            for e in arr {
+                let name = e.get("session").and_then(|x| x.as_str()).unwrap_or("");
+                let lang = e.get("lang").and_then(|x| x.as_str()).unwrap_or("");
+                let calls = e.get("calls").and_then(|x| x.as_u64()).unwrap_or(0);
+                s.push_str(&format!("{} ({}, {} calls)\n", name, lang, calls));
+            }
+        } else if let Some(arr) = v.get("jobs").and_then(|x| x.as_array()) {
+            for e in arr {
+                let id = e.get("jobId").and_then(|x| x.as_str()).unwrap_or("");
+                let lang = e.get("lang").and_then(|x| x.as_str()).unwrap_or("");
+                let running = e.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
+                s.push_str(&format!(
+                    "{} ({}, {})\n",
+                    id,
+                    lang,
+                    if running { "running" } else { "done" }
+                ));
+            }
         }
     }
 

@@ -3548,7 +3548,49 @@ export function compactText(v) {
     } else if (Array.isArray(v.processes)) {
       s = v.processes.map((p) => `${p.pid} ${p.name} ${Math.round(p.memMB || 0)}MB`).join('\n') + '\n'
     } else if (Array.isArray(v.results)) {
-      s = v.results.map((r) => `${r.port} ${r.open ? 'open' : 'closed'}`).join('\n') + '\n'
+      // `results` is shared: op=ports puts {port, open} here, op=batch puts one
+      // full result object per task. Distinguish by the port key.
+      const isPorts = v.results.length > 0 && v.results[0] && v.results[0].port !== undefined
+      if (isPorts) {
+        s = v.results.map((r) => `${r.port} ${r.open ? 'open' : 'closed'}`).join('\n') + '\n'
+      } else {
+        s = v.results
+          .map((r) => {
+            const sub = compactText(r)
+            return sub.endsWith('\n') ? sub : `${sub}\n`
+          })
+          .join('')
+      }
+    } else if (v.binaries && typeof v.binaries === 'object') {
+      for (const key of ['pwsh', 'node', 'python', 'git', 'uv', 'npm', 'pnpm']) {
+        const vv = v.binaries[key]
+        if (!vv) continue
+        let shown = ''
+        if (typeof vv === 'string') shown = vv
+        else if (vv && typeof vv === 'object') {
+          if (typeof vv.path === 'string') {
+            shown = vv.version ? `${vv.path} (${vv.version})` : vv.path
+          } else if (typeof vv.active === 'string') {
+            shown = vv.active
+          } else continue
+        } else continue
+        s += `${key}: ${shown}\n`
+      }
+      if (typeof v.cwd === 'string') s += `cwd: ${v.cwd}\n`
+    } else if (typeof v.jobId === 'string') {
+      s += `jobId: ${v.jobId}\n`
+      if (typeof v.pid === 'number') s += `pid: ${v.pid}\n`
+      if (typeof v.logPath === 'string') s += `log: ${v.logPath}\n`
+    } else if (Array.isArray(v.sessions)) {
+      s = v.sessions
+        .map((e) => `${e.session} (${e.lang}, ${e.calls || 0} calls)`)
+        .join('\n')
+      if (s) s += '\n'
+    } else if (Array.isArray(v.jobs)) {
+      s = v.jobs
+        .map((e) => `${e.jobId} (${e.lang}, ${e.running ? 'running' : 'done'})`)
+        .join('\n')
+      if (s) s += '\n'
     } else if ('value' in v && v.value !== undefined) {
       s = typeof v.value === 'string' ? v.value : JSON.stringify(v.value)
     } else if (typeof v.text === 'string') {
