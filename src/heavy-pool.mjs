@@ -37,9 +37,14 @@ class HeavyBuiltinPool {
   }
 
   _spawn() {
+    // `process.execPath` is electron.exe when this engine runs inside Electron
+    // (DSH's host). Spawning it without ELECTRON_RUN_AS_NODE launches a full
+    // Electron app — which pops up a window on every heavy command. Force the
+    // child to behave as plain Node. Harmless when the host is real node.exe.
     const child = spawn(process.execPath, [WORKER_PATH], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
     })
     child.stdout.setEncoding('utf8')
     child.stderr.on('data', () => {})
