@@ -25,12 +25,14 @@ fn tool_schema() -> Value {
     json!({
         "name": TOOL_NAME,
         "description": concat!(
-            "Warm exec for agents. Run `code` (with `lang`: pwsh|python|sh) or a native `op`.\n",
+            "Warm exec for agents. Run `code` (alias `command`) with `lang`: pwsh|python|sh, or a native `op`.\n",
             "ops and their params: ls(dir,limit,sort,detail) find(dir,pattern,ext,maxResults) ",
             "grep(pattern,dir,ext,maxMatches,isRegex) tail(file,lines,head,filter) json(file,query) ",
             "env(name) diff(fileA,fileB) batch(tasks) proc(action,name,pid) ",
             "http(url,method,headers,body,saveTo) ports(ports,host) poll(jobId) kill(jobId) jobs sessions session_close\n",
             "Also: cwd, session, reset, background, timeoutMs, maxLines, maxChars, verbose.\n",
+            "session=<name> keeps pwsh/python variables and imports across calls (reset:true starts fresh). ",
+            "Long jobs: background=true then op=poll. Prefer op=ls/find/grep/tail over shell for file work.\n",
             "Returns plain text (the output). A trailing [tag] line appears only when something notable ",
             "happened: [exit N], [stderr] ..., [timeout] ..., [+N lines -> path]. No tag means clean success. ",
             "Pass verbose:true to get the full JSON instead."
