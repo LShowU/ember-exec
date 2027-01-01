@@ -28,7 +28,8 @@ import crypto from 'node:crypto'
 import os from 'node:os'
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { runBuiltin, runBuiltinSync, tokenize, BUILTIN_NAMES } from './builtins.js'
+import { runBuiltin, runBuiltinSync, tokenize, BUILTIN_NAMES, builtinHead } from './builtins.js'
+import { getHeavyBuiltinPool, disposeHeavyBuiltinPool, HEAVY_BUILTINS } from './heavy-pool.mjs'
 
 const TMP_DIR = process.env.EMBER_TMP || path.join(os.tmpdir(), 'ember')
 const PROXY_CONFIG_PATH = process.env.EMBER_PROXY_CONFIG || ''
@@ -72,6 +73,7 @@ const stats = {
   memRecycled: 0,
   nativeOps: 0,
   builtinHits: 0,
+  heavyOffloaded: 0,
   bgStarted: 0,
   autoDetached: 0,
   timeoutsKilled: 0,
@@ -3211,6 +3213,21 @@ export async function executeFast(req = {}) {
           cwd: req.cwd && String(req.cwd).trim() ? String(req.cwd).trim() : process.cwd(),
           maxChars,
         }
+        // Blocking builtins (du over a big tree, ls on a huge directory, grep
+        // across many files) run in a child process so the host thread — the
+        // Electron main process in DSH — is never frozen. Everything else stays
+        // inline on the synchronous path, which costs a few microseconds.
+        const head = builtinHead(c)
+        if (head && HEAVY_BUILTINS.has(head)) {
+          const pooled = await getHeavyBuiltinPool()
+            .run(c, bopts, Number(req.timeoutMs) || 60_000)
+            .catch(() => null)
+          if (pooled) {
+            stats.builtinHits++
+            stats.heavyOffloaded++
+            return attachDiagnosis(builtinResult(pooled, { maxLines, maxChars }), req)
+          }
+        }
         // Try the synchronous path first: it skips the promise machinery for the
         // commands an agent issues thousands of times (echo, cat, grep, ...).
         // File-heavy builtins (ls/du/find/grep) go through the async path, where
@@ -3441,6 +3458,7 @@ export function disposeExecEngine() {
   pythonPool.dispose()
   pythonSessionManager.disposeAllSync()
   bgJobManager.disposeAllSync()
+  try { disposeHeavyBuiltinPool() } catch {}
 }
 
 // ============================================================================
