@@ -82,6 +82,91 @@ check('op=batch runs tasks', batch.ok && batch.results.length === 2, 'count=' + 
 const stats = getExecStats()
 check('stats available', stats.calls > 0 && stats.version === 3, 'calls=' + stats.calls)
 
+// 10. streaming output (pwsh + python)
+const pwshChunks = []
+const pwshStreamed = await executeFast({
+  command: 'Write-Output "line1"; Write-Output "line2"',
+  lang: 'pwsh',
+  onOutput: (chunk, stream) => pwshChunks.push({ chunk, stream }),
+})
+check(
+  'pwsh streams chunks to onOutput',
+  pwshStreamed.ok && pwshChunks.length >= 1 && pwshChunks.every((c) => c.stream === 'stdout' || c.stream === 'stderr'),
+  'chunks=' + pwshChunks.length,
+)
+check(
+  'pwsh output still complete with streaming',
+  String(pwshStreamed.output).includes('line1') && String(pwshStreamed.output).includes('line2'),
+)
+
+const pyChunks = []
+const pyStreamed = await executeFast({
+  command: 'import sys\nprint("py-line1", flush=True)\nprint("py-err", file=sys.stderr, flush=True)',
+  lang: 'python',
+  onOutput: (chunk, stream) => pyChunks.push({ chunk, stream }),
+})
+check(
+  'python streams chunks to onOutput',
+  pyStreamed.ok && pyChunks.length >= 1 && pyChunks.some((c) => c.stream === 'stdout'),
+  'chunks=' + pyChunks.length,
+)
+check(
+  'python output still complete with streaming',
+  String(pyStreamed.output).includes('py-line1'),
+)
+
+// a throwing callback must not break the engine
+const safeStreamed = await executeFast({
+  command: 'Write-Output "safe"',
+  lang: 'pwsh',
+  onOutput: () => { throw new Error('callback boom') },
+})
+check('onOutput throwing does not break execution', safeStreamed.ok === true && String(safeStreamed.output).includes('safe'))
+
+// 11. cancellation via AbortSignal (pwsh warm pool)
+const ac = new AbortController()
+setTimeout(() => ac.abort('user cancelled'), 400)
+const cancelledPwsh = await executeFast({
+  command: 'Start-Sleep -Seconds 30',
+  lang: 'pwsh',
+  signal: ac.signal,
+  timeoutMs: 60000,
+})
+check(
+  'pwsh long command can be cancelled',
+  cancelledPwsh.ok === false && cancelledPwsh.cancelled === true && cancelledPwsh.cancelReason === 'user cancelled',
+  JSON.stringify({ cancelled: cancelledPwsh.cancelled, reason: cancelledPwsh.cancelReason, exitCode: cancelledPwsh.exitCode }),
+)
+
+// already-aborted signal returns immediately
+const pre = new AbortController()
+pre.abort('already done')
+const preCancelled = await executeFast({ command: 'Write-Output "never"', lang: 'pwsh', signal: pre.signal })
+check('already-aborted signal is honoured', preCancelled.cancelled === true && preCancelled.ok === false)
+
+// cancellation for a detachable/background command
+const ac2 = new AbortController()
+setTimeout(() => ac2.abort(), 300)
+const cancelledBg = await executeFast({
+  command: 'Start-Sleep -Seconds 30',
+  lang: 'pwsh',
+  signal: ac2.signal,
+  detachOnTimeout: true,
+  timeoutMs: 60000,
+})
+check('detachable command can be cancelled', cancelledBg.ok === false && cancelledBg.cancelled === true, JSON.stringify(cancelledBg.cancelReason))
+
+// python kernel cancellation
+const ac3 = new AbortController()
+setTimeout(() => ac3.abort(), 400)
+const cancelledPy = await executeFast({
+  command: 'import time\ntime.sleep(30)',
+  lang: 'python',
+  signal: ac3.signal,
+  timeoutMs: 60000,
+})
+check('python kernel command can be cancelled', cancelledPy.ok === false && cancelledPy.cancelled === true)
+
 disposeExecEngine()
 
 const failed = results.filter((r) => !r.pass)

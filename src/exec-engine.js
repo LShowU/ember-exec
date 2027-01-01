@@ -68,7 +68,28 @@ const stats = {
   bgStarted: 0,
   autoDetached: 0,
   timeoutsKilled: 0,
+  cancelled: 0,
   totalMs: 0,
+}
+
+/** Normalise an AbortSignal reason into a short human-readable string. */
+function abortReasonText(signal, fallback = 'aborted') {
+  const r = signal?.reason
+  if (r === undefined || r === null) return fallback
+  if (typeof r === 'string') return r
+  if (r instanceof Error) return r.message || fallback
+  try { return String(r) } catch { return fallback }
+}
+
+/** Invoke a user-supplied streaming callback without ever breaking the engine. */
+function safeEmit(job, chunk, stream) {
+  if (!job || typeof job.onOutput !== 'function' || !chunk) return
+  try { job.onOutput(chunk, stream) } catch {}
+}
+
+/** A cancelled result keeps the standard result shape so callers stay compatible. */
+function cancelledFields(reason) {
+  return { cancelled: true, cancelReason: reason || 'aborted' }
 }
 
 function stripAnsi(s) {
@@ -386,6 +407,7 @@ class WarmPwshWorker {
     proc.stderr.on('data', (chunk) => {
       if (this.activeJob) {
         this.activeJob.stderr = appendCapped(this.activeJob.stderr, chunk)
+        safeEmit(this.activeJob, chunk, 'stderr')
         this.activeJob.touch()
       } else {
         this.errBuf = appendCapped(this.errBuf, chunk)
@@ -428,7 +450,9 @@ class WarmPwshWorker {
       const after = this.buf.slice(idx + marker.length)
       const m = after.match(/^(-?\d+)__(?:(\d+)__)?/)
       if (m && (after.includes('\n') || (m[2] !== undefined) || after.length >= m[0].length + 12)) {
-        job.stdout += this.buf.slice(0, idx)
+        const tailChunk = this.buf.slice(0, idx)
+        job.stdout += tailChunk
+        safeEmit(job, tailChunk, 'stdout')
         const ec = Number(m[1])
         const rssKB = m[2] ? Number(m[2]) : 0
         if (rssKB > 0) this.lastRssMB = +(rssKB / 1024).toFixed(1)
@@ -445,7 +469,9 @@ class WarmPwshWorker {
     }
     if (this.buf.length > 96) {
       const flushLen = this.buf.length - 96
-      job.stdout = appendCapped(job.stdout, this.buf.slice(0, flushLen))
+      const chunk = this.buf.slice(0, flushLen)
+      job.stdout = appendCapped(job.stdout, chunk)
+      safeEmit(job, chunk, 'stdout')
       this.buf = this.buf.slice(flushLen)
       job.touch()
     }
@@ -475,7 +501,7 @@ class WarmPwshWorker {
     })
   }
 
-  async run(code, { cwd = '', timeoutMs = 30_000, idleTimeoutMs = 20_000, maxLines = 100, maxChars = 8000, sessionName = null } = {}) {
+  async run(code, { cwd = '', timeoutMs = 30_000, idleTimeoutMs = 20_000, maxLines = 100, maxChars = 8000, sessionName = null, onOutput = null, signal = null } = {}) {
     this.busy = true
     try {
       await this.waitReady()
@@ -499,6 +525,7 @@ class WarmPwshWorker {
         nonce,
         stdout: '',
         stderr: '',
+        onOutput: typeof onOutput === 'function' ? onOutput : null,
         touch: () => {
           if (idleTimeoutMs > 0) {
             clearTimeout(idleTimer)
@@ -510,6 +537,7 @@ class WarmPwshWorker {
           settled = true
           clearTimeout(totalTimer)
           clearTimeout(idleTimer)
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort)
           const ms = Math.round(performance.now() - t0)
           stats.totalMs += ms
           const formatted = formatStreams(job.stdout, job.stderr, { maxLines, maxChars, errorText: meta.error })
@@ -522,6 +550,7 @@ class WarmPwshWorker {
             ...(meta.error ? { error: meta.error } : {}),
             timedOut: Boolean(meta.timedOut),
             timeoutReason: meta.timeoutReason || null,
+            ...(meta.cancelled ? cancelledFields(meta.cancelReason) : {}),
             ms,
             output: formatted.output,
             ...(formatted.stderr ? { stderr: formatted.stderr } : {}),
@@ -552,9 +581,31 @@ class WarmPwshWorker {
         })
       }
 
+      const onAbort = () => {
+        if (settled) return
+        stats.cancelled++
+        this.activeJob = null
+        this.busy = false
+        this.dead = true
+        if (this.buf) {
+          job.stdout += this.buf
+          this.buf = ''
+        }
+        killTree(this.proc?.pid)
+        job.finish({ ok: false, exitCode: 130, cancelled: true, cancelReason: abortReasonText(signal) })
+      }
+
       this.activeJob = job
       totalTimer = setTimeout(() => onTimeout('total'), timeoutMs)
       job.touch()
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
 
       const cwdB64 = Buffer.from(String(cwd || ''), 'utf8').toString('base64')
       const codeB64 = Buffer.from(String(code || ''), 'utf8').toString('base64')
@@ -1107,7 +1158,9 @@ class WarmPythonWorker {
       const after = this.buf.slice(idx + marker.length)
       const nlIdx = after.indexOf('\n')
       if (nlIdx >= 0) {
-        job.stdout = appendCapped(job.stdout, this.buf.slice(0, idx))
+        const tailChunk = this.buf.slice(0, idx)
+        job.stdout = appendCapped(job.stdout, tailChunk)
+        safeEmit(job, tailChunk, 'stdout')
         const metaLine = after.slice(0, nlIdx).replace(/\r$/, '')
         const parts = metaLine.split('|')
         const ec = Number(parts[0])
@@ -1122,7 +1175,9 @@ class WarmPythonWorker {
     }
     if (this.buf.length > 96) {
       const flushLen = this.buf.length - 96
-      job.stdout = appendCapped(job.stdout, this.buf.slice(0, flushLen))
+      const chunk = this.buf.slice(0, flushLen)
+      job.stdout = appendCapped(job.stdout, chunk)
+      safeEmit(job, chunk, 'stdout')
       this.buf = this.buf.slice(flushLen)
       job.touch()
     }
@@ -1146,7 +1201,9 @@ class WarmPythonWorker {
     }
     if (this.errBuf.length > 96) {
       const flushLen = this.errBuf.length - 96
-      job.stderr = appendCapped(job.stderr, this.errBuf.slice(0, flushLen))
+      const chunk = this.errBuf.slice(0, flushLen)
+      job.stderr = appendCapped(job.stderr, chunk)
+      safeEmit(job, chunk, 'stderr')
       this.errBuf = this.errBuf.slice(flushLen)
       job.touch()
     }
@@ -1176,7 +1233,7 @@ class WarmPythonWorker {
     })
   }
 
-  async run(code, { cwd = '', timeoutMs = 30_000, idleTimeoutMs = 20_000, maxLines = 100, maxChars = 8000, sessionName = null } = {}) {
+  async run(code, { cwd = '', timeoutMs = 30_000, idleTimeoutMs = 20_000, maxLines = 100, maxChars = 8000, sessionName = null, onOutput = null, signal = null } = {}) {
     this.busy = true
     const t0 = performance.now()
     try {
@@ -1225,6 +1282,7 @@ class WarmPythonWorker {
         stdoutDone: false,
         stderrDone: false,
         errGraceTimer: null,
+        onOutput: typeof onOutput === 'function' ? onOutput : null,
         touch: () => {
           if (idleTimeoutMs > 0) {
             clearTimeout(idleTimer)
@@ -1237,6 +1295,7 @@ class WarmPythonWorker {
           clearTimeout(totalTimer)
           clearTimeout(idleTimer)
           if (job.errGraceTimer) { clearTimeout(job.errGraceTimer); job.errGraceTimer = null }
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort)
           const ms = Math.round(performance.now() - t0)
           stats.totalMs += ms
           const formatted = formatStreams(job.stdout, job.stderr, { maxLines, maxChars, errorText: meta.error })
@@ -1252,6 +1311,7 @@ class WarmPythonWorker {
             ...(meta.error ? { error: meta.error } : {}),
             timedOut: Boolean(meta.timedOut),
             timeoutReason: meta.timeoutReason || null,
+            ...(meta.cancelled ? cancelledFields(meta.cancelReason) : {}),
             ms,
             output: formatted.output,
             ...(formatted.stderr ? { stderr: formatted.stderr } : {}),
@@ -1279,9 +1339,29 @@ class WarmPythonWorker {
         })
       }
 
+      const onAbort = () => {
+        if (settled) return
+        stats.cancelled++
+        this.activeJob = null
+        this.busy = false
+        this.dead = true
+        if (this.buf) { job.stdout = appendCapped(job.stdout, this.buf); this.buf = '' }
+        if (this.errBuf) { job.stderr = appendCapped(job.stderr, this.errBuf); this.errBuf = '' }
+        killTree(this.proc?.pid)
+        job.finish({ ok: false, exitCode: 130, cancelled: true, cancelReason: abortReasonText(signal) })
+      }
+
       this.activeJob = job
       totalTimer = setTimeout(() => onTimeout('total'), timeoutMs)
       job.touch()
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
 
       const cwdB64 = Buffer.from(String(cwd || ''), 'utf8').toString('base64')
       const codeB64 = Buffer.from(String(code || ''), 'utf8').toString('base64')
@@ -1764,6 +1844,7 @@ class BgJobManager {
       killed: false,
       stdout: '',
       stderr: '',
+      onOutput: typeof opts.onOutput === 'function' ? opts.onOutput : null,
       waiters: new Set(),
       notify() {
         for (const fn of [...this.waiters]) {
@@ -1775,8 +1856,8 @@ class BgJobManager {
     proc.stdout.setEncoding('utf8')
     proc.stderr.setEncoding('utf8')
     proc.stdin.on('error', () => {})
-    proc.stdout.on('data', (d) => { job.stdout = appendCapped(job.stdout, d); job.notify() })
-    proc.stderr.on('data', (d) => { job.stderr = appendCapped(job.stderr, d); job.notify() })
+    proc.stdout.on('data', (d) => { job.stdout = appendCapped(job.stdout, d); safeEmit(job, d, 'stdout'); job.notify() })
+    proc.stderr.on('data', (d) => { job.stderr = appendCapped(job.stderr, d); safeEmit(job, d, 'stderr'); job.notify() })
     proc.on('error', (err) => {
       job.stderr = appendCapped(job.stderr, String(err?.message || err))
       if (job.running) {
@@ -1817,12 +1898,21 @@ class BgJobManager {
     background = false,
     detachOnTimeout = false,
     pythonBin = '',
+    onOutput = null,
+    signal = null,
   } = {}) {
     let job
     try {
-      job = this.spawnManaged(lang, code, { cwd, env, pythonBin })
+      job = this.spawnManaged(lang, code, { cwd, env, pythonBin, onOutput })
     } catch (err) {
       return { ok: false, lang, error: String(err?.message || err) }
+    }
+
+    if (signal && signal.aborted) {
+      job.killed = true
+      killTree(job.pid)
+      const reason = abortReasonText(signal)
+      return { ok: false, lang, warm: false, exitCode: 130, ...cancelledFields(reason), ms: 0, output: '' }
     }
 
     if (background) {
@@ -1884,6 +1974,7 @@ class BgJobManager {
         clearTimeout(totalTimer)
         clearTimeout(idleTimer)
         job.waiters.delete(onEvent)
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort)
       }
 
       const finishCompleted = () => {
@@ -1969,6 +2060,40 @@ class BgJobManager {
           clearTimeout(idleTimer)
           idleTimer = setTimeout(() => onTimeout('idle'), idleTimeoutMs)
         }
+      }
+
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        stats.cancelled++
+        cleanupTimers()
+        job.killed = true
+        killTree(job.pid)
+        if (job.tempFile) { try { fs.unlinkSync(job.tempFile) } catch {} job.tempFile = null }
+        const ms = Math.round(performance.now() - job.t0)
+        stats.totalMs += ms
+        const formatted = formatStreams(job.stdout, job.stderr, { maxLines, maxChars })
+        resolve({
+          ok: false,
+          lang,
+          warm: false,
+          exitCode: 130,
+          ...cancelledFields(abortReasonText(signal)),
+          ms,
+          output: formatted.output,
+          ...(formatted.stderr ? { stderr: formatted.stderr } : {}),
+          truncated: formatted.truncated,
+          totalLines: formatted.totalLines,
+          fullLogPath: formatted.fullLogPath,
+        })
+      }
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
       }
 
       const onEvent = () => {
@@ -3037,6 +3162,8 @@ export async function executeFast(req = {}) {
     pythonBin: explicitPythonBin ? String(req.pythonBin).trim() : '',
     maxLines: Number(req.maxLines) || 100,
     maxChars: Number(req.maxChars) || 8000,
+    onOutput: typeof req.onOutput === 'function' ? req.onOutput : null,
+    signal: req.signal || null,
   }
 
   const wantBg = Boolean(req.background)
@@ -3136,6 +3263,7 @@ export const TOOL_DESCRIPTION = [
   '• Warm persistent Python kernel pool (auto .venv discovery, persistent globals in named sessions, ~600MB idle RSS recycling) plus direct node/cmd',
   '• Stateful named sessions (session="name", pwsh and python): cwd/venv/env/variables persist across calls; reset=true and op="session_close" supported',
   '• Background jobs & auto-detach: background=true / detachOnTimeout=true return a jobId; manage with op="poll" (waitMs supported) / "kill" / "jobs"',
+  '• Streaming & cancellation: onOutput(chunk, stream) receives incremental output; passing an AbortSignal as signal kills the command and returns cancelled: true',
   '• Structured failure diagnosis: failures carry a one-line actionable diagnosis; ok:true stays noise-free',
   '• Zero-shell native primitives returning structured JSON: op="ls" | "tail" | "find" | "grep" | "proc" | "http" | "ports" | "json" | "env" | "diff"; use op="batch" for concurrent probes',
 ].join('\n')
@@ -3151,6 +3279,8 @@ export const TOOL_PARAMETERS = {
   detachOnTimeout: { type: 'boolean', description: 'On timeout, detach to background instead of killing (default on for heavy commands)' },
   timeoutMs: { type: 'number', description: 'Total timeout in ms (default 30000; heavy commands 120000; max 180000)' },
   idleTimeoutMs: { type: 'number', description: 'No-output idle timeout in ms (default 20000; heavy 60000; 0 disables)' },
+  onOutput: { type: 'function', description: 'Optional streaming callback (chunk, stream) => void; receives stdout/stderr chunks as they arrive' },
+  signal: { type: 'object', description: 'Optional AbortSignal: aborting it kills the running command and resolves with cancelled: true' },
   op: { type: 'string', description: 'Zero-shell primitive: "ls" | "tail" | "find" | "grep" | "proc" | "http" | "ports" | "json" | "env" | "diff" | "poll" | "kill" | "jobs" | "sessions" | "session_close" | "batch"' },
   dir: { type: 'string', description: 'op=ls/find/grep/env/diff target directory' },
   file: { type: 'string', description: 'op=tail/json/diff(git single file) target file path' },

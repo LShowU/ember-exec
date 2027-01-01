@@ -89,6 +89,7 @@ Ember 把进程留着不关。**你只为命令本身付费，不再为启动付
 3. **持久 Python 内核** — 轻量 Jupyter 式内核，自动向上 4 级发现 `.venv` / `venv`，`sys.modules` 保留；命名会话保留 globals、DataFrame、模型对象。
 4. **状态延续** — `session: "项目名"` 让 cwd、venv、环境变量、变量跨调用存活；空闲 10 分钟自动回收。
 5. **后台作业** — 长安装/编译/下载传 `background: true` 或超时自动转后台，返回 `jobId`，用 `op: poll|kill|jobs` 管理。
+6. **流式输出与取消** — 传 `onOutput` 实时拿到分块输出（pwsh / python / 后台作业都支持）；传 `signal` 可随时中止命令，返回 `cancelled: true`。
 6. **结构化判错** — 失败时附带一行高置信度 `diagnosis`（缺模块、端口冲突、命令不存在、文件锁、PS 5.1 语法、网络错误），成功时零噪声。
 7. **零 Shell 原生原语** — `ls | tail | find | grep | proc | http | ports | json | env | diff | batch` 直接返回结构化 JSON，只读探测可用 `batch` 一次并发完成。
 
@@ -151,6 +152,8 @@ disposeExecEngine()
 | `session` / `reset` | 命名会话 / 重置会话 |
 | `background` / `detachOnTimeout` | 后台启动 / 超时自动转后台 |
 | `timeoutMs` / `idleTimeoutMs` | 总超时（默认 30s，重型 120s，上限 180s）/ 无输出空闲超时（默认 20s） |
+| `onOutput` | 可选流式回调 `(chunk, stream) => void`，stdout/stderr 分块实时推送 |
+| `signal` | 可选 `AbortSignal`：中止时终止命令，返回 `cancelled: true` 与 `cancelReason` |
 | `op` | `ls` `tail` `find` `grep` `proc` `http` `ports` `json` `env` `diff` `poll` `kill` `jobs` `sessions` `session_close` `batch` |
 
 完整参数见 `src/exec-engine.js` 顶部的 `TOOL_PARAMETERS`，或 `ember-exec --help`。
