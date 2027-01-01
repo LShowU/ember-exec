@@ -42,18 +42,36 @@ Node 版的全部延迟都压在 **进程启动** 上：
 
 ### Token 预算
 
-响应刻意精简，让 agent 少付费：
+token 花在两处，**工具 schema 每一轮都发给模型**，结果只在调用时发一次。
+所以省 schema 的收益是乘轮数的。
 
-* 省略无信息量的字段：`null`、`timedOut:false`、`truncated:false`
-* 去掉回显字段 `argv` / `command`
-* `op ls` 默认只返回 `name` + `type`，要 `sizeKB`/`mtime` 时传 `detail:true`
-* 输出超出预算会截断，并给出 `truncated` + `fullLogPath`
+**结果**：默认返回纯文本，不再包 JSON。JSON 信封光字段名就 ~30 token，
+而 payload 常常只有一两个词。只有出问题时才附一行 `[tag]`：
 
-| 任务 | 精简前 | 精简后 |
+```
+hi                                    ← 干净成功，没有 tag
+[exit 1]                              ← 非零退出
+[stderr] boom                         ← stderr
+[+100000 lines -> C:\...\log]         ← 被截断
+[timeout] 无输出空闲超时 (20000ms)
+```
+
+「没有 tag = 干净成功」。传 `verbose:true` 拿回完整 JSON。
+
+**Schema**：只声明 8 个常用属性，其余 op 参数以紧凑文本列在 description 里。
+MCP 与 DSH 都不校验 `additionalProperties`（实测确认未声明参数照常通过），
+所以 `dir`/`pattern` 这类参数仍然可用。
+
+| | 之前 | 现在 |
 |---|---|---|
-| `echo hi` | 165 B | **87 B** |
-| `op ls` 10 文件 | 889 B | **459 B** |
-| `batch` 100 条 | 16625 B | **8845 B** |
+| schema（每轮都发） | 1422–2246 token | **300–321 token** |
+| 单次结果合计（6 个任务） | 5273 token | **657 token** |
+| `echo hi` 单次结果 | 44 token | **1 token** |
+| `ls` 10 文件 | 351 token | **50 token** |
+| `batch` 100 条 | 4320 token | **300 token** |
+
+对照 fastsh（3 个工具）：schema 1466 token、结果合计 4726 token。
+
 
 ## 用法
 

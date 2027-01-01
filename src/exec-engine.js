@@ -3474,61 +3474,26 @@ export function disposeExecEngine() {
 export const TOOL_NAME = 'ember_exec'
 
 export const TOOL_DESCRIPTION = [
-  'Fast warm execution engine (drop-in replacement for slow one-shot shells).',
-  '• Warm PowerShell worker pool (ms-level latency, UTF-8 framed, stdout/stderr split)',
-  '• Warm persistent Python kernel pool (auto .venv discovery, persistent globals in named sessions, ~600MB idle RSS recycling) plus direct node/cmd',
-  '• Stateful named sessions (session="name", pwsh and python): cwd/venv/env/variables persist across calls; reset=true and op="session_close" supported',
-  '• Background jobs & auto-detach: background=true / detachOnTimeout=true return a jobId; manage with op="poll" (waitMs supported) / "kill" / "jobs"',
-  '• Streaming & cancellation: onOutput(chunk, stream) receives incremental output; passing an AbortSignal as signal kills the command and returns cancelled: true',
-  '• Structured failure diagnosis: failures carry a one-line actionable diagnosis; ok:true stays noise-free',
-  '• Zero-shell native primitives returning structured JSON: op="ls" | "tail" | "find" | "grep" | "proc" | "http" | "ports" | "json" | "env" | "diff"; use op="batch" for concurrent probes',
-].join('\n')
+  'Warm exec for agents. Run `code` (with `lang`: pwsh|python|sh) or a native `op`.',
+  'ops and their params: ls(dir,limit,sort,detail) find(dir,pattern,ext,maxResults) ',
+  'grep(pattern,dir,ext,maxMatches,isRegex) tail(file,lines,head,filter) json(file,query) ',
+  'env(name) diff(fileA,fileB) batch(tasks) proc(action,name,pid) ',
+  'http(url,method,headers,body,saveTo) ports(ports,host) poll(jobId) kill(jobId) jobs sessions session_close',
+  'Also: cwd, session, reset, background, timeoutMs, maxLines, maxChars, verbose.',
+  'Returns plain text (the output). A trailing [tag] line appears only when something notable ',
+  'happened: [exit N], [stderr] ..., [timeout] ..., [+N lines -> path]. No tag means clean success. ',
+  'Pass verbose:true to get the full JSON instead.',
+].join('')
 
 export const TOOL_PARAMETERS = {
-  command: { type: 'string', description: 'Command or full multi-line script to run (no escaping needed)' },
-  lang: { type: 'string', description: 'Language: "pwsh" (default, warm PowerShell pool) | "sh" (in-process POSIX builtins: echo/cat/ls/grep/wc/head/tail/sort/mkdir/rm/cp/mv/touch… zero process, ~0.05 ms; unknown commands fall back to pwsh) | "python" (warm kernel + auto .venv) | "node" | "cmd"' },
-  cwd: { type: 'string', description: 'Absolute working directory (named sessions keep the previous cwd when omitted)' },
-  pythonBin: { type: 'string', description: 'Optional (lang="python"): explicit python.exe path, overriding auto .venv discovery' },
-  session: { type: 'string', description: 'Optional: named stateful session (pwsh or python); persists cwd/venv/variables; idle 10 min GC' },
-  reset: { type: 'boolean', description: 'With session: reset that named session when true' },
-  background: { type: 'boolean', description: 'Start immediately in the background and return a jobId' },
-  detachOnTimeout: { type: 'boolean', description: 'On timeout, detach to background instead of killing (default on for heavy commands)' },
-  timeoutMs: { type: 'number', description: 'Total timeout in ms (default 30000; heavy commands 120000; max 180000)' },
-  idleTimeoutMs: { type: 'number', description: 'No-output idle timeout in ms (default 20000; heavy 60000; 0 disables)' },
-  onOutput: { type: 'string', description: '(library-only — not expressible as a tool parameter) Streaming callback (chunk, stream) => void; call executeFast({ onOutput }) directly' },
-  signal: { type: 'string', description: '(library-only — not expressible as a tool parameter) AbortSignal placeholder; call executeFast({ signal }) directly' },
-  op: { type: 'string', description: 'Zero-shell primitive: "ls" | "tail" | "find" | "grep" | "proc" | "http" | "ports" | "json" | "env" | "diff" | "poll" | "kill" | "jobs" | "sessions" | "session_close" | "batch"' },
-  dir: { type: 'string', description: 'op=ls/find/grep/env/diff target directory' },
-  file: { type: 'string', description: 'op=tail/json/diff(git single file) target file path' },
-  fileA: { type: 'string', description: 'op=diff two-file mode: old file path' },
-  fileB: { type: 'string', description: 'op=diff two-file mode: new file path' },
-  stat: { type: 'boolean', description: 'op=diff (git mode): emit --stat summary' },
-  staged: { type: 'boolean', description: 'op=diff (git mode): diff against the index (--cached)' },
-  ref: { type: 'string', description: 'op=diff (git mode): git ref to compare against (e.g. "HEAD~1")' },
-  contextLines: { type: 'number', description: 'op=diff (two-file mode): unified diff context lines (default 3)' },
-  pattern: { type: 'string', description: 'op=find glob pattern, or op=grep search text/regex' },
-  ext: { type: 'string', description: 'op=find/grep extension filter (e.g. ".js")' },
-  sort: { type: 'string', description: 'op=ls sort order: "name" | "mtime" | "size"' },
-  lines: { type: 'number', description: 'op=tail number of lines to return (default 80)' },
-  head: { type: 'boolean', description: 'op=tail: read the head of the file when true' },
-  filter: { type: 'string', description: 'op=tail: regex filter on lines' },
-  action: { type: 'string', description: 'op=proc action: "list" (default) | "kill"' },
-  name: { type: 'string', description: 'op=proc fuzzy process name filter' },
-  pid: { type: 'number', description: 'op=proc specific PID (query or terminate)' },
-  port: { type: 'number', description: 'op=proc reverse lookup the process holding a port' },
-  url: { type: 'string', description: 'op=http request URL' },
-  method: { type: 'string', description: 'op=http method (default GET)' },
-  headers: { type: 'object', description: 'op=http request headers', additionalProperties: true },
-  body: { type: 'string', description: 'op=http request body' },
-  proxy: { type: 'string', description: 'op=http proxy: "auto" (direct, fall back to local proxy) | "direct" | "proxy" | "http://127.0.0.1:PORT"' },
-  saveTo: { type: 'string', description: 'op=http: download and save to this absolute path (returns bytes and sha256)' },
-  ports: { type: 'array', description: 'op=ports: array of ports to probe concurrently', items: { type: 'number' } },
-  query: { type: 'string', description: 'op=json dot path query (e.g. "scripts.build")' },
-  jobId: { type: 'string', description: 'op=poll/kill target background job id' },
-  waitMs: { type: 'number', description: 'op=poll: max ms to wait for new output or completion (0-15000)' },
-  stdoutOffset: { type: 'number', description: 'op=poll incremental stdout offset' },
-  stderrOffset: { type: 'number', description: 'op=poll incremental stderr offset' },
-  tasks: { type: 'array', description: 'op=batch array of concurrent task objects', items: { type: 'object', additionalProperties: true } },
+  code: { type: 'string' },
+  lang: { type: 'string' },
+  op: { type: 'string' },
+  cwd: { type: 'string' },
+  session: { type: 'string' },
+  timeoutMs: { type: 'number' },
+  maxLines: { type: 'number' },
+  verbose: { type: 'boolean' },
 }
 
 /**
@@ -3550,12 +3515,69 @@ export function createToolDefinition() {
     parameters: TOOL_PARAMETERS,
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      render: (_args, value) => [{ type: 'text', text: compactText(value) }],
     },
     async execute(args) {
       const res = await executeFast(args || {})
       return JSON.parse(JSON.stringify(res ?? { ok: true }))
     },
   }
+}
+
+/**
+ * Render a result as the least text that still tells the agent everything.
+ *
+ * A JSON envelope costs ~30 tokens of field names even when the payload is one
+ * word. We return the output verbatim and append a short `[tag]` line only when
+ * something notable happened (non-zero exit, stderr, truncation, timeout).
+ * "No tag" means clean success, which is the common case.
+ */
+export function compactText(v) {
+  if (!v || typeof v !== 'object') return String(v)
+  if (v.error) return `[error] ${v.error}`
+
+  let s = typeof v.output === 'string' ? v.output : ''
+
+  if (!s) {
+    if (Array.isArray(v.entries)) {
+      s = v.entries.map((e) => (e.type === 'dir' ? `${e.name}/` : e.name)).join('\n') + '\n'
+    } else if (Array.isArray(v.files)) {
+      s = v.files.map((f) => `${f.path}`).join('\n') + '\n'
+    } else if (Array.isArray(v.matches)) {
+      s = v.matches.map((m) => `${m.file}:${m.line}: ${m.text}`).join('\n') + '\n'
+    } else if (Array.isArray(v.processes)) {
+      s = v.processes.map((p) => `${p.pid} ${p.name} ${Math.round(p.memMB || 0)}MB`).join('\n') + '\n'
+    } else if (Array.isArray(v.results)) {
+      s = v.results.map((r) => `${r.port} ${r.open ? 'open' : 'closed'}`).join('\n') + '\n'
+    } else if ('value' in v && v.value !== undefined) {
+      s = typeof v.value === 'string' ? v.value : JSON.stringify(v.value)
+    } else if (typeof v.text === 'string') {
+      s = v.text
+    }
+  }
+
+  const pushTag = (tag) => {
+    if (s && !s.endsWith('\n')) s += '\n'
+    s += tag + '\n'
+  }
+
+  if (v.stderr) pushTag(`[stderr] ${String(v.stderr).trimEnd()}`)
+
+  if (v.timedOut) {
+    pushTag(`[timeout] ${v.timeoutReason || 'timeout'}`)
+  } else if (v.exitCode) {
+    pushTag(`[exit ${v.exitCode}]`)
+  }
+
+  if (v.truncated && !s.includes('lines omitted')) {
+    const total = v.totalLines ?? v.total ?? 0
+    const shown = v.count ?? 0
+    if (v.fullLogPath) pushTag(`[+${total} lines -> ${v.fullLogPath}]`)
+    else if (total && shown) pushTag(`[showing ${shown} of ${total}]`)
+  }
+
+  if (v.diagnosis && v.diagnosis.hint) pushTag(`[hint] ${v.diagnosis.hint}`)
+
+  return s || '(no output)'
 }
 

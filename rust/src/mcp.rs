@@ -1,4 +1,18 @@
 //! MCP stdio server (newline-delimited JSON-RPC 2.0).
+//!
+//! Two token-cost design rules, because the schema is re-sent on every model
+//! turn while the result is paid once per call:
+//!
+//! 1. **Schema stays tiny.** Only the handful of always-used properties are
+//!    declared; op-specific parameters are listed in the description as a
+//!    compact reference instead of ~40 JSON Schema entries. MCP does not
+//!    validate arguments against the schema, so undeclared params still work.
+//!
+//! 2. **Results are plain text, not a JSON envelope.** A JSON wrapper costs
+//!    ~30 tokens of field names even when the payload is one word. We return
+//!    the output verbatim and append a short `[tag]` line only when something
+//!    notable happened (non-zero exit, stderr, truncation, timeout). An agent
+//!    reads "no tag" as "clean success", which is the common case.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -11,77 +25,157 @@ fn tool_schema() -> Value {
     json!({
         "name": TOOL_NAME,
         "description": concat!(
-            "Always-warm execution engine for agents. Two modes:\n",
-            "1) Run code — set `lang` to pwsh (default), python or sh, and pass `code`.\n",
-            "   sh runs 34 POSIX builtins in-process (echo/cat/ls/grep/sort/wc/tail/head/\n",
-            "   mkdir/rm/cp/mv/touch/seq/uniq/cut/tr/base/...); anything else falls through to pwsh.\n",
-            "2) Native ops — set `op` to ls/find/grep/tail/proc/http/ports/json/env/diff/batch.\n",
-            "   These avoid starting a shell entirely and are the fastest path for file/system queries.\n",
-            "Warm pools: a persistent pwsh worker and a persistent python kernel are kept alive,\n",
-            "so a second call costs a few ms instead of a process spawn. Use `session` to keep\n",
-            "state (variables, imports) between calls; use `background` for long jobs and poll with op=\"poll\".\n",
-            "Output is budgeted: long output is truncated with `truncated` + `fullLogPath`.\n",
-            "Prefer native ops over shell for listing, searching and reading files."
+            "Warm exec for agents. Run `code` (with `lang`: pwsh|python|sh) or a native `op`.\n",
+            "ops and their params: ls(dir,limit,sort,detail) find(dir,pattern,ext,maxResults) ",
+            "grep(pattern,dir,ext,maxMatches,isRegex) tail(file,lines,head,filter) json(file,query) ",
+            "env(name) diff(fileA,fileB) batch(tasks) proc(action,name,pid) ",
+            "http(url,method,headers,body,saveTo) ports(ports,host) poll(jobId) kill(jobId) jobs sessions session_close\n",
+            "Also: cwd, session, reset, background, timeoutMs, maxLines, maxChars, verbose.\n",
+            "Returns plain text (the output). A trailing [tag] line appears only when something notable ",
+            "happened: [exit N], [stderr] ..., [timeout] ..., [+N lines -> path]. No tag means clean success. ",
+            "Pass verbose:true to get the full JSON instead."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "op": {
-                    "type": "string",
-                    "enum": ["ls", "find", "grep", "tail", "proc", "http", "ports", "json", "env", "diff", "batch", "poll", "kill", "jobs", "sessions", "session_close"],
-                    "description": "Run a native operation instead of code. See per-op params below."
-                },
-                "lang": {
-                    "type": "string",
-                    "enum": ["pwsh", "python", "sh"],
-                    "default": "pwsh",
-                    "description": "Language for `code`. sh = in-process POSIX builtins; pwsh/python use warm pools."
-                },
-                "code": {"type": "string", "description": "Code to execute (alias: command)."},
-                "command": {"type": "string", "description": "Alias for `code`."},
-                "cwd": {"type": "string", "description": "Working directory. Defaults to the server cwd."},
-                "session": {"type": "string", "description": "Named stateful session. Variables persist across calls."},
-                "reset": {"type": "boolean", "description": "With `session`: start a fresh session, discarding previous state."},
-                "background": {"type": "boolean", "description": "Start detached and return a jobId; poll it with op=\"poll\"."},
-                "timeoutMs": {"type": "number", "default": 30000, "description": "Total timeout."},
-                "idleTimeoutMs": {"type": "number", "default": 20000, "description": "Kill if no output for this long."},
-                "maxLines": {"type": "number", "default": 100, "description": "Output budget (lines)."},
-                "maxChars": {"type": "number", "default": 8000, "description": "Output budget (chars)."},
-
-                "dir": {"type": "string", "description": "op=ls/find/grep/env: target directory."},
-                "path": {"type": "string", "description": "Alias for `dir`."},
-                "file": {"type": "string", "description": "op=tail/json: target file."},
-                "pattern": {"type": "string", "description": "op=find: glob (*.json); op=grep: text or regex."},
-                "ext": {"type": "string", "description": "op=find/grep: extension filter, e.g. json."},
-                "query": {"type": "string", "description": "op=json: dot path, e.g. items.0.name."},
-                "detail": {"type": "boolean", "default": false, "description": "op=ls: include sizeKB and mtime (costs one stat per entry)."},
-                "sort": {"type": "string", "enum": ["name", "size", "mtime"], "default": "name", "description": "op=ls: sort order."},
-                "limit": {"type": "number", "default": 120, "description": "op=ls: max entries returned."},
-                "hidden": {"type": "boolean", "default": true, "description": "op=ls: include dotfiles."},
-                "lines": {"type": "number", "default": 80, "description": "op=tail: how many lines."},
-                "head": {"type": "boolean", "default": false, "description": "op=tail: read from the start instead of the end."},
-                "filter": {"type": "string", "description": "op=tail: only lines matching this text."},
-                "caseSensitive": {"type": "boolean", "description": "op=tail/grep: case-sensitive match."},
-                "maxResults": {"type": "number", "description": "op=find: max files."},
-                "maxMatches": {"type": "number", "description": "op=grep: max matches."},
-                "isRegex": {"type": "boolean", "description": "op=grep: treat pattern as a regex."},
-                "name": {"type": "string", "description": "op=proc/env: process-name or env-var filter."},
-                "action": {"type": "string", "enum": ["list", "kill"], "description": "op=proc."},
-                "pid": {"type": "number", "description": "op=proc: target process."},
-                "ports": {"type": "array", "items": {"type": "number"}, "description": "op=ports: ports to probe."},
-                "host": {"type": "string", "default": "127.0.0.1", "description": "op=ports: host."},
-                "url": {"type": "string", "description": "op=http: URL to fetch."},
-                "method": {"type": "string", "default": "GET", "description": "op=http: HTTP method."},
-                "headers": {"type": "object", "description": "op=http: request headers."},
-                "body": {"type": "string", "description": "op=http: request body."},
-                "saveTo": {"type": "string", "description": "op=http: save the response body to this file."},
-                "fileA": {"type": "string", "description": "op=diff: first file."},
-                "fileB": {"type": "string", "description": "op=diff: second file."},
-                "tasks": {"type": "array", "description": "op=batch: list of requests to run in one call."},
-                "jobId": {"type": "string", "description": "op=poll/kill: job to query or stop."}
+                "code": {"type": "string"},
+                "lang": {"type": "string"},
+                "op": {"type": "string"},
+                "cwd": {"type": "string"},
+                "session": {"type": "string"},
+                "timeoutMs": {"type": "number"},
+                "maxLines": {"type": "number"},
+                "verbose": {"type": "boolean"}
             }
         }
     })
+}
+
+/// Render a result as the least text that still tells the agent everything.
+fn compact_text(v: &Value) -> String {
+    // Hard error with no payload.
+    if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
+        if !err.is_empty() {
+            return format!("[error] {}", err);
+        }
+    }
+
+    let out = v.get("output").and_then(|x| x.as_str()).unwrap_or("");
+    let mut s = out.to_string();
+
+    // Ops that carry a payload array instead of `output`.
+    if s.is_empty() {
+        if let Some(entries) = v.get("entries").and_then(|x| x.as_array()) {
+            for e in entries {
+                let name = e.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                let kind = e.get("type").and_then(|x| x.as_str()).unwrap_or("file");
+                if kind == "dir" {
+                    s.push_str(name);
+                    s.push('/');
+                } else {
+                    s.push_str(name);
+                }
+                s.push('\n');
+            }
+        } else if let Some(files) = v.get("files").and_then(|x| x.as_array()) {
+            for f in files {
+                if let Some(p) = f.get("path").and_then(|x| x.as_str()) {
+                    s.push_str(p);
+                    s.push('\n');
+                }
+            }
+        } else if let Some(matches) = v.get("matches").and_then(|x| x.as_array()) {
+            for m in matches {
+                let file = m.get("file").and_then(|x| x.as_str()).unwrap_or("");
+                let line = m.get("line").and_then(|x| x.as_u64()).unwrap_or(0);
+                let text = m.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                s.push_str(&format!("{}:{}: {}\n", file, line, text));
+            }
+        } else if let Some(procs) = v.get("processes").and_then(|x| x.as_array()) {
+            for p in procs {
+                let name = p.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                let pid = p.get("pid").and_then(|x| x.as_u64()).unwrap_or(0);
+                let mem = p.get("memMB").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                s.push_str(&format!("{} {} {:.0}MB\n", pid, name, mem));
+            }
+        } else if let Some(results) = v.get("results").and_then(|x| x.as_array()) {
+            for r in results {
+                let port = r.get("port").and_then(|x| x.as_u64()).unwrap_or(0);
+                let open = r.get("open").and_then(|x| x.as_bool()).unwrap_or(false);
+                s.push_str(&format!("{} {}\n", port, if open { "open" } else { "closed" }));
+            }
+        } else if let Some(val) = v.get("value") {
+            // op=json: the queried leaf, rendered compactly.
+            match val {
+                Value::String(x) => s.push_str(x),
+                other => s.push_str(&serde_json::to_string(other).unwrap_or_default()),
+            }
+        } else if let Some(text) = v.get("text").and_then(|x| x.as_str()) {
+            // op=diff
+            s.push_str(text);
+        }
+    }
+
+    let push_tag = |s: &mut String, tag: &str| {
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str(tag);
+        s.push('\n');
+    };
+
+    if let Some(e) = v.get("stderr").and_then(|x| x.as_str()) {
+        if !e.is_empty() {
+            push_tag(&mut s, &format!("[stderr] {}", e.trim_end()));
+        }
+    }
+
+    let timed_out = v.get("timedOut").and_then(|x| x.as_bool()).unwrap_or(false);
+    if timed_out {
+        let reason = v.get("timeoutReason").and_then(|x| x.as_str()).unwrap_or("timeout");
+        push_tag(&mut s, &format!("[timeout] {}", reason));
+    } else {
+        let code = v.get("exitCode").and_then(|x| x.as_i64()).unwrap_or(0);
+        if code != 0 {
+            push_tag(&mut s, &format!("[exit {}]", code));
+        }
+    }
+
+    if v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false) {
+        // budget_output already embeds "... [N lines omitted; full output saved
+        // to PATH] ..." inside the text — do not repeat it.
+        let already_marked = s.contains("lines omitted");
+        if !already_marked {
+            // Ops report their size as `total`; command output uses `totalLines`.
+            let total = v
+                .get("totalLines")
+                .and_then(|x| x.as_u64())
+                .or_else(|| v.get("total").and_then(|x| x.as_u64()))
+                .unwrap_or(0);
+            let shown = v.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+            match v.get("fullLogPath").and_then(|x| x.as_str()) {
+                Some(p) if !p.is_empty() => {
+                    push_tag(&mut s, &format!("[+{} lines -> {}]", total, p))
+                }
+                _ if total > 0 && shown > 0 => {
+                    push_tag(&mut s, &format!("[showing {} of {}]", shown, total))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(d) = v.get("diagnosis") {
+        if let Some(hint) = d.get("hint").and_then(|x| x.as_str()) {
+            push_tag(&mut s, &format!("[hint] {}", hint));
+        }
+    }
+
+    if s.is_empty() {
+        // Nothing to say: keep it explicit but cheap.
+        return "(no output)".to_string();
+    }
+    s
 }
 
 pub async fn serve(engine: Engine) -> std::io::Result<()> {
@@ -127,12 +221,18 @@ pub async fn serve(engine: Engine) -> std::io::Result<()> {
                     }))
                 } else {
                     let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                    let verbose = args.get("verbose").and_then(|v| v.as_bool()).unwrap_or(false);
                     let result = execute_fast(&engine, &args).await;
+                    let text = if verbose {
+                        serde_json::to_string(&result).unwrap_or_default()
+                    } else {
+                        compact_text(&result)
+                    };
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": id.clone().unwrap_or(Value::Null),
                         "result": {
-                            "content": [{"type": "text", "text": serde_json::to_string(&result).unwrap_or_default()}],
+                            "content": [{"type": "text", "text": text}],
                             "isError": !result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
                         }
                     }))
